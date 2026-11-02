@@ -1,43 +1,312 @@
 //! `prelum` — the command line.
 //!
-//! At this stage it only has a tokenizer, so it only has one useful verb:
-//! `prelum tokens FILE`, which prints what L0 sees.  That is the tool used to
-//! answer "what did TeX actually read here" while the engine grows.
+//! `prelum FILE` typesets a document and writes its SVG.  The engine is a
+//! library and the binary is a thin skin over it: read the source, run the
+//! interpreter, walk the pages into a scene, write the scene.  Nothing here
+//! knows what a box is.
+//!
+//! Fonts are found by name: `NAME.tfm` for the metrics and `NAME.pfb` for the
+//! shapes, in every `--font-dir`, then in `$PRELUM_FONTS`, then next to the
+//! document.  There is no font map file yet and no cache: the name a TFM has
+//! is the name the font program has.
 
 use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use prelum_box::Node;
+use prelum_expand::{FontSource, Interpreter, Stop};
 use prelum_input::{BytesSource, Catcode, CatcodeTable, Lexer, Token};
+use prelum_scene::{Font, Scene};
+use prelum_type1::Library;
+
+/// Exit codes, as `docs/07-spec.md` 10.1 gives them.
+const OK: u8 = 0;
+const TYPESET: u8 = 1;
+const USAGE: u8 = 2;
+const IO: u8 = 3;
 
 fn main() -> ExitCode {
-    let mut args = std::env::args().skip(1);
-    let Some(cmd) = args.next() else {
-        usage();
-        return ExitCode::from(2);
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("tokens") {
+        let Some(path) = args.get(1) else {
+            usage();
+            return ExitCode::from(USAGE);
+        };
+        return match dump_tokens(path) {
+            Ok(()) => ExitCode::from(OK),
+            Err(error) => {
+                eprintln!("prelum: {path}: {error}");
+                ExitCode::from(IO)
+            }
+        };
+    }
+    let options = match Options::parse(&args) {
+        Ok(Some(options)) => options,
+        Ok(None) => {
+            usage();
+            return ExitCode::from(OK);
+        }
+        Err(message) => {
+            eprintln!("prelum: {message}");
+            usage();
+            return ExitCode::from(USAGE);
+        }
     };
-    match cmd.as_str() {
-        "tokens" => {
-            let Some(path) = args.next() else {
-                usage();
-                return ExitCode::from(2);
-            };
-            match dump_tokens(&path) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(e) => {
-                    eprintln!("prelum: {path}: {e}");
-                    ExitCode::from(3)
+    ExitCode::from(compile(&options))
+}
+
+/// What the command line asked for.
+struct Options {
+    /// The document to read.
+    input: PathBuf,
+    /// Where the SVG goes, if `-o` said.
+    output: Option<PathBuf>,
+    /// The name the output and the log take, if `--jobname` said.
+    jobname: Option<String>,
+    /// Where the output and the log go, if `--output-directory` said.
+    directory: Option<PathBuf>,
+    /// Where the fonts are looked for first.
+    font_dirs: Vec<PathBuf>,
+}
+
+impl Options {
+    /// Parse the arguments; `Ok(None)` means help was asked for.
+    fn parse(args: &[String]) -> Result<Option<Options>, String> {
+        let mut options = Options {
+            input: PathBuf::new(),
+            output: None,
+            jobname: None,
+            directory: None,
+            font_dirs: Vec::new(),
+        };
+        let mut at = 0;
+        let mut input = None;
+        while at < args.len() {
+            let argument = args[at].as_str();
+            match argument {
+                "-h" | "--help" => return Ok(None),
+                "-o" => options.output = Some(PathBuf::from(take(args, &mut at, "-o")?)),
+                "--jobname" => options.jobname = Some(take(args, &mut at, "--jobname")?),
+                "--output-directory" => {
+                    options.directory =
+                        Some(PathBuf::from(take(args, &mut at, "--output-directory")?));
+                }
+                "--font-dir" => {
+                    options
+                        .font_dirs
+                        .push(PathBuf::from(take(args, &mut at, "--font-dir")?));
+                }
+                "-T" => {
+                    let target = take(args, &mut at, "-T")?;
+                    if target != "svg" {
+                        return Err(format!("-T {target} is not implemented yet"));
+                    }
+                }
+                other if other.starts_with('-') => {
+                    return Err(format!("unknown option '{other}'"));
+                }
+                other => {
+                    if input.is_some() {
+                        return Err("more than one input file".to_string());
+                    }
+                    input = Some(PathBuf::from(other));
                 }
             }
+            at += 1;
         }
-        "-h" | "--help" | "help" => {
-            usage();
-            ExitCode::SUCCESS
+        options.input = input.ok_or("no input file")?;
+        Ok(Some(options))
+    }
+}
+
+/// The value of an option that needs one.
+fn take(args: &[String], at: &mut usize, option: &str) -> Result<String, String> {
+    *at += 1;
+    args.get(*at)
+        .cloned()
+        .ok_or_else(|| format!("{option} needs a value"))
+}
+
+/// Typeset, write the SVG and the log, and say how it went.
+fn compile(options: &Options) -> u8 {
+    let path = source_path(&options.input);
+    let source = match std::fs::read(&path) {
+        Ok(source) => source,
+        Err(error) => {
+            eprintln!("prelum: {}: {error}", path.display());
+            return IO;
         }
-        other => {
-            eprintln!("prelum: unknown command '{other}'");
-            usage();
-            ExitCode::from(2)
+    };
+
+    let mut dirs = options.font_dirs.clone();
+    if let Some(environment) = std::env::var_os("PRELUM_FONTS") {
+        dirs.extend(std::env::split_paths(&environment));
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            dirs.push(parent.to_path_buf());
         }
+    }
+    dirs.push(PathBuf::from("."));
+
+    let mut interpreter = Interpreter::new(CatcodeTable::plain());
+    interpreter.set_font_source(Box::new(Files { dirs: dirs.clone() }));
+    interpreter.push_source(Box::new(BytesSource::new(
+        path.to_string_lossy().into_owned(),
+        source,
+    )));
+    let stop = interpreter.run();
+
+    let scene = scene_of(&interpreter);
+    let Some(library) = library(&scene, &dirs) else {
+        return IO;
+    };
+
+    let mut svg = String::new();
+    let warnings = match prelum_svg::write_embedded(&scene, &library, &mut svg) {
+        Ok(warnings) => warnings,
+        Err(error) => {
+            eprintln!("prelum: {error}");
+            return TYPESET;
+        }
+    };
+    for warning in &warnings {
+        match warning {
+            prelum_svg::Warning::RestrictedFont { font } => eprintln!(
+                "prelum: {} is marked restricted; its text is drawn as outlines",
+                String::from_utf8_lossy(font)
+            ),
+        }
+    }
+
+    let output = output_path(options, &path);
+    if let Some(parent) = output.parent() {
+        if !parent.as_os_str().is_empty() {
+            if let Err(error) = std::fs::create_dir_all(parent) {
+                eprintln!("prelum: {}: {error}", parent.display());
+                return IO;
+            }
+        }
+    }
+    if let Err(error) = std::fs::write(&output, &svg) {
+        eprintln!("prelum: {}: {error}", output.display());
+        return IO;
+    }
+    let _ = std::fs::write(output.with_extension("log"), interpreter.transcript());
+
+    let mut failed = !interpreter.diagnostics().is_empty();
+    for diagnostic in interpreter.diagnostics() {
+        eprintln!("! {}", diagnostic.kind);
+    }
+    if let Stop::Unsupported(name) = stop {
+        failed = true;
+        eprintln!(
+            "! \\{} is not implemented yet",
+            String::from_utf8_lossy(interpreter.interner().name(name))
+        );
+    }
+    if failed {
+        TYPESET
+    } else {
+        OK
+    }
+}
+
+/// The document, with `.tex` added when the name has no extension and no file.
+fn source_path(input: &Path) -> PathBuf {
+    if input.extension().is_none() && !input.exists() {
+        input.with_extension("tex")
+    } else {
+        input.to_path_buf()
+    }
+}
+
+/// Where the SVG goes: `-o`, or the job name in the output directory.
+fn output_path(options: &Options, input: &Path) -> PathBuf {
+    if let Some(output) = &options.output {
+        return output.clone();
+    }
+    let jobname = match &options.jobname {
+        Some(name) => name.clone(),
+        None => input
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "prelum".to_string()),
+    };
+    let name = format!("{jobname}.svg");
+    match &options.directory {
+        Some(directory) => directory.join(name),
+        None => PathBuf::from(name),
+    }
+}
+
+/// The engine's font table as the scene wants it, and the pages as a scene.
+fn scene_of(interpreter: &Interpreter) -> Scene {
+    let eqtb = interpreter.expander().eqtb();
+    let fonts: Vec<Font> = (0..eqtb.font_count())
+        .map(|index| {
+            let font = eqtb.font(u16::try_from(index).unwrap_or(0));
+            Font {
+                name: font.name.clone(),
+                size: font.size,
+            }
+        })
+        .collect();
+    let mut scene = Scene::default();
+    for page in interpreter.pages() {
+        if let Node::VList(list) = page {
+            scene.push_page(list, &fonts);
+        }
+    }
+    scene
+}
+
+/// The programs the scene's fonts need, or `None` when one is missing.
+fn library(scene: &Scene, dirs: &[PathBuf]) -> Option<Library> {
+    let mut library = Library::new();
+    for font in scene.fonts() {
+        if library.get(&font.name).is_some() {
+            continue;
+        }
+        let Some(program) = read(dirs, &font.name, "pfb") else {
+            eprintln!(
+                "prelum: cannot find {}.pfb",
+                String::from_utf8_lossy(&font.name)
+            );
+            return None;
+        };
+        if let Err(error) = library.insert(&font.name, &program) {
+            eprintln!(
+                "prelum: {}.pfb: {error}",
+                String::from_utf8_lossy(&font.name)
+            );
+            return None;
+        }
+    }
+    Some(library)
+}
+
+/// `NAME.ext` in the first directory that has it.
+fn read(dirs: &[PathBuf], name: &[u8], extension: &str) -> Option<Vec<u8>> {
+    let name = std::str::from_utf8(name).ok()?;
+    for dir in dirs {
+        let path = dir.join(format!("{name}.{extension}"));
+        if let Ok(data) = std::fs::read(path) {
+            return Some(data);
+        }
+    }
+    None
+}
+
+/// The metric files, by name.
+struct Files {
+    dirs: Vec<PathBuf>,
+}
+
+impl FontSource for Files {
+    fn read(&mut self, name: &[u8]) -> Option<Vec<u8>> {
+        read(&self.dirs, name, "tfm")
     }
 }
 
@@ -46,11 +315,19 @@ fn usage() {
         "prelum 0.0.1 — a pure-Rust TeX engine\n\
          \n\
          USAGE:\n\
-         \x20   prelum tokens FILE     print the token stream of FILE\n\
-         \x20   prelum help            this message"
+         \x20   prelum [options] FILE\n\
+         \n\
+         OPTIONS:\n\
+         \x20   -o FILE                 output path (default: FILE.svg)\n\
+         \x20   -T svg                  output target (only svg for now)\n\
+         \x20   --jobname NAME          the name of the output and the log\n\
+         \x20   --output-directory DIR  where they go\n\
+         \x20   --font-dir DIR          where NAME.tfm and NAME.pfb live\n\
+         \x20   -h, --help              this message\n\
+         \n\
+         \x20   prelum tokens FILE       print the token stream of FILE"
     );
 }
-
 fn dump_tokens(path: &str) -> std::io::Result<()> {
     let source = BytesSource::from_path(path)?;
     let mut lexer = Lexer::new(CatcodeTable::plain());

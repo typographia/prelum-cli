@@ -12,7 +12,12 @@ name = "prelum"
 path = "src/main.rs"
 
 [dependencies]
+prelum-box = { path = "../prelum-box" }
+prelum-expand = { path = "../prelum-expand" }
 prelum-input = { path = "../prelum-input" }
+prelum-scene = { path = "../prelum-scene" }
+prelum-svg = { path = "../prelum-svg" }
+prelum-type1 = { path = "../prelum-type1" }
 
 [lints]
 workspace = true
