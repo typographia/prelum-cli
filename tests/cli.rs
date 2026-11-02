@@ -135,6 +135,46 @@ fn a_document_becomes_a_dvi() {
 }
 
 #[test]
+fn a_dvi_compares_with_itself() {
+    let Some(fonts) = fonts() else { return };
+    let dir = scratch("dvi-diff");
+    let tex = dir.join("hello.tex");
+    std::fs::write(&tex, DOCUMENT).expect("the document is written");
+    let font_dir = fonts.to_str().expect("a path");
+
+    let out = prelum(&[
+        tex.to_str().expect("a path"),
+        "-T",
+        "dvi",
+        "--font-dir",
+        font_dir,
+        "--output-directory",
+        dir.to_str().expect("a path"),
+    ]);
+    assert_eq!(out.status.code(), Some(0));
+
+    let dvi = dir.join("hello.dvi");
+    let out = prelum(&[
+        "dvi-diff",
+        dvi.to_str().expect("a path"),
+        dvi.to_str().expect("a path"),
+        "--font-dir",
+        font_dir,
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("set the same items"),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+#[test]
 fn an_unknown_target_is_a_usage_error() {
     let out = prelum(&["-T", "ps", "nothing.tex"]);
     assert_eq!(out.status.code(), Some(2));

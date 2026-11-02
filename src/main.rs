@@ -10,6 +10,8 @@
 //! document.  There is no font map file yet and no cache: the name a TFM has
 //! is the name the font program has.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -28,6 +30,16 @@ const IO: u8 = 3;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("dvi-diff") {
+        return match dvi_diff(&args[1..]) {
+            Ok(true) => ExitCode::from(OK),
+            Ok(false) => ExitCode::from(TYPESET),
+            Err(message) => {
+                eprintln!("prelum: {message}");
+                ExitCode::from(USAGE)
+            }
+        };
+    }
     if args.first().map(String::as_str) == Some("tokens") {
         let Some(path) = args.get(1) else {
             usage();
@@ -490,9 +502,118 @@ fn usage() {
          \x20   --format FILE           load a dumped format first\n\
          \x20   -h, --help              this message\n\
          \n\
-         \x20   prelum tokens FILE       print the token stream of FILE"
+         \x20   prelum tokens FILE       print the token stream of FILE\n\
+         \x20   prelum dvi-diff A B      where two DVI files first disagree"
     );
 }
+/// `prelum dvi-diff A.dvi B.dvi`: where two files first disagree.
+///
+/// `Ok(true)` when they set the same items in the same places.  The exit
+/// code is the point: a script can run this as a gate.
+fn dvi_diff(args: &[String]) -> Result<bool, String> {
+    let mut paths = Vec::new();
+    let mut dirs = Vec::new();
+    let mut at = 0;
+    while at < args.len() {
+        match args[at].as_str() {
+            "--font-dir" => {
+                at += 1;
+                let value = args.get(at).ok_or("--font-dir needs a value")?;
+                dirs.push(PathBuf::from(value));
+            }
+            other if other.starts_with('-') => return Err(format!("unknown option '{other}'")),
+            other => paths.push(PathBuf::from(other)),
+        }
+        at += 1;
+    }
+    if paths.len() != 2 {
+        return Err("dvi-diff needs two files".to_string());
+    }
+    if let Some(environment) = std::env::var_os("PRELUM_FONTS") {
+        dirs.extend(std::env::split_paths(&environment));
+    }
+    dirs.push(PathBuf::from("."));
+
+    let metrics = TfmMetrics {
+        dirs: &dirs,
+        tfms: RefCell::new(HashMap::new()),
+    };
+    let ours = read_dvi(&paths[0], &metrics)?;
+    let theirs = read_dvi(&paths[1], &metrics)?;
+    match prelum_dvi::first_divergence(&ours, &theirs) {
+        None => {
+            println!(
+                "{} and {} set the same items",
+                paths[0].display(),
+                paths[1].display()
+            );
+            Ok(true)
+        }
+        Some(divergence) => {
+            println!(
+                "{}: page {}, item {}",
+                paths[0].display(),
+                divergence.page + 1,
+                divergence.item
+            );
+            println!("  first:  {}", describe(divergence.ours));
+            println!("  second: {}", describe(divergence.theirs));
+            Ok(false)
+        }
+    }
+}
+
+fn read_dvi(
+    path: &Path,
+    metrics: &dyn prelum_dvi::Metrics,
+) -> Result<prelum_dvi::Document, String> {
+    let bytes = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    prelum_dvi::read(&bytes, metrics).map_err(|error| format!("{}: {error}", path.display()))
+}
+
+/// One item, for the line `dvi-diff` prints.
+fn describe(item: Option<prelum_dvi::Item>) -> String {
+    match item {
+        None => "nothing".to_string(),
+        Some(prelum_dvi::Item::Glyph { font, ch, h, v }) => {
+            let shown = if (32..127).contains(&ch) {
+                format!("{:?}", u8::try_from(ch).unwrap_or(b'?') as char)
+            } else {
+                format!("code {ch}")
+            };
+            format!("character {shown} of font {font} at ({h}, {v})")
+        }
+        Some(prelum_dvi::Item::Rule {
+            h,
+            v,
+            width,
+            height,
+        }) => format!("a rule {width} wide and {height} high at ({h}, {v})"),
+    }
+}
+
+/// The metrics a DVI reader needs: the TFM of each font, at the size the file
+/// used it at.
+struct TfmMetrics<'a> {
+    dirs: &'a [PathBuf],
+    tfms: RefCell<HashMap<Vec<u8>, Option<prelum_font_tfm::Tfm>>>,
+}
+
+impl prelum_dvi::Metrics for TfmMetrics<'_> {
+    fn width(&self, name: &[u8], size: i32, ch: u32) -> Option<i32> {
+        let mut tfms = self.tfms.borrow_mut();
+        let tfm = tfms.entry(name.to_vec()).or_insert_with(|| {
+            let bytes = read(self.dirs, name, "tfm")?;
+            prelum_font_tfm::Tfm::parse(&bytes).ok()
+        });
+        let code = u16::try_from(ch).ok()?;
+        tfm.as_ref()?
+            .at(size)
+            .char_info(code)
+            .map(|info| info.width)
+    }
+}
+
 fn dump_tokens(path: &str) -> std::io::Result<()> {
     let source = BytesSource::from_path(path)?;
     let mut lexer = Lexer::new(CatcodeTable::plain());
