@@ -224,7 +224,7 @@ fn an_unimplemented_control_sequence_is_a_typesetting_error() {
         &tex,
         concat!(
             r"\hsize=100pt \vsize=200pt \font\a=cmr10 \a hi\par",
-            "\\leaders",
+            "\\vadjust",
         ),
     )
     .expect("the document is written");
