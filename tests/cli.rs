@@ -135,6 +135,36 @@ fn a_document_becomes_a_dvi() {
 }
 
 #[test]
+fn a_document_writes_its_own_file() {
+    let Some(fonts) = fonts() else { return };
+    let dir = scratch("openout");
+    let tex = dir.join("hello.tex");
+    let source = [
+        DOCUMENT,
+        r" \immediate\openout0=notes \immediate\write0{one}",
+        r" \immediate\write0{two}\closeout0",
+    ]
+    .concat();
+    std::fs::write(&tex, source).expect("the document is written");
+
+    let out = prelum(&[
+        tex.to_str().expect("a path"),
+        "--font-dir",
+        fonts.to_str().expect("a path"),
+        "--output-directory",
+        dir.to_str().expect("a path"),
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let notes = std::fs::read_to_string(dir.join("notes.tex")).expect("the stream's file");
+    assert_eq!(notes, "one\ntwo\n");
+}
+
+#[test]
 fn a_dvi_compares_with_itself() {
     let Some(fonts) = fonts() else { return };
     let dir = scratch("dvi-diff");

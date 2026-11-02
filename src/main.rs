@@ -182,6 +182,13 @@ fn compile(options: &Options) -> u8 {
     };
     interpreter.set_font_source(Box::new(Files { dirs: dirs.clone() }));
     interpreter.set_file_source(Box::new(Files { dirs: dirs.clone() }));
+    // `\openout` writes where the output goes, so a document that writes its
+    // own `.aux` does not scatter files next to the sources.
+    let out_dir = options
+        .directory
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("."));
+    interpreter.set_file_sink(Box::new(Output { dir: out_dir }));
     interpreter.push_source(Box::new(BytesSource::new(
         path.to_string_lossy().into_owned(),
         source,
@@ -459,6 +466,20 @@ fn read(dirs: &[PathBuf], name: &[u8], extension: &str) -> Option<Vec<u8>> {
         }
     }
     None
+}
+
+/// Where `\openout` writes: the output directory.
+struct Output {
+    dir: PathBuf,
+}
+
+impl prelum_expand::FileSink for Output {
+    fn write(&mut self, name: &str, text: &str) -> bool {
+        if !self.dir.as_os_str().is_empty() && std::fs::create_dir_all(&self.dir).is_err() {
+            return false;
+        }
+        std::fs::write(self.dir.join(name), text).is_ok()
+    }
 }
 
 /// The metric files, by name.
