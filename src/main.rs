@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use prelum_box::Node;
-use prelum_expand::{FontSource, Interpreter, Stop};
+use prelum_expand::{FileSource, FontSource, Interpreter, Stop};
 use prelum_input::{BytesSource, Catcode, CatcodeTable, Lexer, Token};
 use prelum_scene::{Font, Scene};
 use prelum_type1::Library;
@@ -68,6 +68,8 @@ struct Options {
     directory: Option<PathBuf>,
     /// Where the fonts are looked for first.
     font_dirs: Vec<PathBuf>,
+    /// A dumped format to load before the document, if `--format` said.
+    format: Option<PathBuf>,
 }
 
 impl Options {
@@ -79,6 +81,7 @@ impl Options {
             jobname: None,
             directory: None,
             font_dirs: Vec::new(),
+            format: None,
         };
         let mut at = 0;
         let mut input = None;
@@ -96,6 +99,9 @@ impl Options {
                     options
                         .font_dirs
                         .push(PathBuf::from(take(args, &mut at, "--font-dir")?));
+                }
+                "--format" => {
+                    options.format = Some(PathBuf::from(take(args, &mut at, "--format")?));
                 }
                 "-T" => {
                     let target = take(args, &mut at, "-T")?;
@@ -150,13 +156,26 @@ fn compile(options: &Options) -> u8 {
     }
     dirs.push(PathBuf::from("."));
 
-    let mut interpreter = Interpreter::new(CatcodeTable::plain());
+    let mut interpreter = match &options.format {
+        Some(format) => match load_format(format) {
+            Ok(interpreter) => interpreter,
+            Err(code) => return code,
+        },
+        None => Interpreter::new(CatcodeTable::plain()),
+    };
     interpreter.set_font_source(Box::new(Files { dirs: dirs.clone() }));
+    interpreter.set_file_source(Box::new(Files { dirs: dirs.clone() }));
     interpreter.push_source(Box::new(BytesSource::new(
         path.to_string_lossy().into_owned(),
         source,
     )));
     let stop = interpreter.run();
+
+    // `\dump` ends the run so that the host can write the tables
+    // (tex.web:20471); there is no page to draw.
+    if stop == Stop::Dumped {
+        return write_format(options, &path, &interpreter);
+    }
 
     let scene = scene_of(&interpreter);
     let Some(library) = library(&scene, &dirs) else {
@@ -210,6 +229,47 @@ fn compile(options: &Options) -> u8 {
         TYPESET
     } else {
         OK
+    }
+}
+
+/// Load a dumped format, or say why it cannot be read.
+fn load_format(path: &Path) -> Result<Interpreter, u8> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            eprintln!("prelum: {}: {error}", path.display());
+            return Err(IO);
+        }
+    };
+    prelum_format::load(&bytes).map_err(|error| {
+        eprintln!("prelum: {}: {error}", path.display());
+        TYPESET
+    })
+}
+
+/// `\dump`: write the tables the run built, as `JOBNAME.fmt`.
+fn write_format(options: &Options, input: &Path, interpreter: &Interpreter) -> u8 {
+    let output = output_path(options, input).with_extension("fmt");
+    if let Some(parent) = output.parent() {
+        if !parent.as_os_str().is_empty() {
+            if let Err(error) = std::fs::create_dir_all(parent) {
+                eprintln!("prelum: {}: {error}", parent.display());
+                return IO;
+            }
+        }
+    }
+    if let Err(error) = std::fs::write(&output, prelum_format::save(interpreter)) {
+        eprintln!("prelum: {}: {error}", output.display());
+        return IO;
+    }
+    let _ = std::fs::write(output.with_extension("log"), interpreter.transcript());
+    for diagnostic in interpreter.diagnostics() {
+        eprintln!("! {}", diagnostic.kind);
+    }
+    if interpreter.diagnostics().is_empty() {
+        OK
+    } else {
+        TYPESET
     }
 }
 
@@ -310,6 +370,20 @@ impl FontSource for Files {
     }
 }
 
+impl FileSource for Files {
+    fn read(&mut self, name: &str) -> Option<Vec<u8>> {
+        // TeX appends `.tex` when the name has no extension of its own.
+        let file = if Path::new(name).extension().is_some() {
+            name.to_string()
+        } else {
+            format!("{name}.tex")
+        };
+        self.dirs
+            .iter()
+            .find_map(|dir| std::fs::read(dir.join(&file)).ok())
+    }
+}
+
 fn usage() {
     eprintln!(
         "prelum 0.0.1 — a pure-Rust TeX engine\n\
@@ -323,6 +397,7 @@ fn usage() {
          \x20   --jobname NAME          the name of the output and the log\n\
          \x20   --output-directory DIR  where they go\n\
          \x20   --font-dir DIR          where NAME.tfm and NAME.pfb live\n\
+         \x20   --format FILE           load a dumped format first\n\
          \x20   -h, --help              this message\n\
          \n\
          \x20   prelum tokens FILE       print the token stream of FILE"
