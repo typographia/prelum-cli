@@ -70,6 +70,8 @@ struct Options {
     font_dirs: Vec<PathBuf>,
     /// A dumped format to load before the document, if `--format` said.
     format: Option<PathBuf>,
+    /// What to write: the scene as SVG, or the page list as DVI.
+    target: Target,
 }
 
 impl Options {
@@ -82,6 +84,7 @@ impl Options {
             directory: None,
             font_dirs: Vec::new(),
             format: None,
+            target: Target::Svg,
         };
         let mut at = 0;
         let mut input = None;
@@ -105,9 +108,11 @@ impl Options {
                 }
                 "-T" => {
                     let target = take(args, &mut at, "-T")?;
-                    if target != "svg" {
-                        return Err(format!("-T {target} is not implemented yet"));
-                    }
+                    options.target = match target.as_str() {
+                        "svg" => Target::Svg,
+                        "dvi" => Target::Dvi,
+                        other => return Err(format!("-T {other} is not a target")),
+                    };
                 }
                 other if other.starts_with('-') => {
                     return Err(format!("unknown option '{other}'"));
@@ -177,6 +182,10 @@ fn compile(options: &Options) -> u8 {
         return write_format(options, &path, &interpreter);
     }
 
+    if options.target == Target::Dvi {
+        return write_dvi(options, &path, &interpreter, stop);
+    }
+
     let scene = scene_of(&interpreter);
     let Some(library) = library(&scene, &dirs) else {
         return IO;
@@ -199,7 +208,7 @@ fn compile(options: &Options) -> u8 {
         }
     }
 
-    let output = output_path(options, &path);
+    let output = output_path(options, &path, "svg");
     if let Some(parent) = output.parent() {
         if !parent.as_os_str().is_empty() {
             if let Err(error) = std::fs::create_dir_all(parent) {
@@ -209,6 +218,86 @@ fn compile(options: &Options) -> u8 {
         }
     }
     if let Err(error) = std::fs::write(&output, &svg) {
+        eprintln!("prelum: {}: {error}", output.display());
+        return IO;
+    }
+    let _ = std::fs::write(output.with_extension("log"), interpreter.transcript());
+
+    let mut failed = !interpreter.diagnostics().is_empty();
+    for diagnostic in interpreter.diagnostics() {
+        eprintln!("! {}", diagnostic.kind);
+    }
+    if let Stop::Unsupported(name) = stop {
+        failed = true;
+        eprintln!(
+            "! \\{} is not implemented yet",
+            String::from_utf8_lossy(interpreter.interner().name(name))
+        );
+    }
+    if failed {
+        TYPESET
+    } else {
+        OK
+    }
+}
+
+/// What the file is written as.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Target {
+    /// The scene, as SVG.
+    Svg,
+    /// The page list, as DVI (docs/01-architecture.md).
+    Dvi,
+}
+
+/// The font table the DVI writer needs: name, checksum and sizes.
+struct DviFonts<'a> {
+    eqtb: &'a prelum_expand::Eqtb,
+}
+
+impl prelum_dvi::FontTable for DviFonts<'_> {
+    fn def(&self, font: u16) -> Option<prelum_dvi::FontDef> {
+        let f = self.eqtb.font(font);
+        let tfm = f.metrics.as_ref()?;
+        Some(prelum_dvi::FontDef {
+            name: f.name.to_vec(),
+            area: Vec::new(),
+            checksum: tfm.checksum(),
+            scale: f.size,
+            design: tfm.design_size(),
+        })
+    }
+}
+
+/// \shipout to a DVI file: the page list, not the scene.
+fn write_dvi(options: &Options, input: &Path, interpreter: &Interpreter, stop: Stop) -> u8 {
+    let eqtb = interpreter.expander().eqtb();
+    let pages: Vec<prelum_box::VList> = interpreter
+        .pages()
+        .iter()
+        .filter_map(|node| match node {
+            prelum_box::Node::VList(b) => Some(b.clone()),
+            _ => None,
+        })
+        .collect();
+    let mut counts = [0i32; 10];
+    for (i, slot) in counts.iter_mut().enumerate() {
+        *slot = eqtb.count(u16::try_from(i).expect("ten counters"));
+    }
+    let comment = format!("prelum {}", env!("CARGO_PKG_VERSION"));
+    let fonts = DviFonts { eqtb };
+    let bytes = prelum_dvi::write(&pages, &fonts, comment.as_bytes(), &counts);
+
+    let output = output_path(options, input, "dvi");
+    if let Some(parent) = output.parent() {
+        if !parent.as_os_str().is_empty() {
+            if let Err(error) = std::fs::create_dir_all(parent) {
+                eprintln!("prelum: {}: {error}", parent.display());
+                return IO;
+            }
+        }
+    }
+    if let Err(error) = std::fs::write(&output, bytes) {
         eprintln!("prelum: {}: {error}", output.display());
         return IO;
     }
@@ -249,7 +338,7 @@ fn load_format(path: &Path) -> Result<Interpreter, u8> {
 
 /// `\dump`: write the tables the run built, as `JOBNAME.fmt`.
 fn write_format(options: &Options, input: &Path, interpreter: &Interpreter) -> u8 {
-    let output = output_path(options, input).with_extension("fmt");
+    let output = output_path(options, input, "fmt");
     if let Some(parent) = output.parent() {
         if !parent.as_os_str().is_empty() {
             if let Err(error) = std::fs::create_dir_all(parent) {
@@ -282,8 +371,9 @@ fn source_path(input: &Path) -> PathBuf {
     }
 }
 
-/// Where the SVG goes: `-o`, or the job name in the output directory.
-fn output_path(options: &Options, input: &Path) -> PathBuf {
+/// Where the output goes: `-o` as given, or the job name in the output
+/// directory with `extension`.
+fn output_path(options: &Options, input: &Path, extension: &str) -> PathBuf {
     if let Some(output) = &options.output {
         return output.clone();
     }
@@ -294,7 +384,7 @@ fn output_path(options: &Options, input: &Path) -> PathBuf {
             .map(|stem| stem.to_string_lossy().into_owned())
             .unwrap_or_else(|| "prelum".to_string()),
     };
-    let name = format!("{jobname}.svg");
+    let name = format!("{jobname}.{extension}");
     match &options.directory {
         Some(directory) => directory.join(name),
         None => PathBuf::from(name),
@@ -392,8 +482,8 @@ fn usage() {
          \x20   prelum [options] FILE\n\
          \n\
          OPTIONS:\n\
-         \x20   -o FILE                 output path (default: FILE.svg)\n\
-         \x20   -T svg                  output target (only svg for now)\n\
+         \x20   -o FILE                 output path (default: JOBNAME.EXT)\n\
+         \x20   -T svg|dvi              what to write: the scene, or the page list\n\
          \x20   --jobname NAME          the name of the output and the log\n\
          \x20   --output-directory DIR  where they go\n\
          \x20   --font-dir DIR          where NAME.tfm and NAME.pfb live\n\

@@ -105,11 +105,41 @@ fn a_missing_font_is_an_io_error() {
 }
 
 #[test]
+fn a_document_becomes_a_dvi() {
+    let Some(fonts) = fonts() else { return };
+    let dir = scratch("dvi");
+    let tex = dir.join("hello.tex");
+    std::fs::write(&tex, DOCUMENT).expect("the document is written");
+
+    let out = prelum(&[
+        tex.to_str().expect("a path"),
+        "-T",
+        "dvi",
+        "--font-dir",
+        fonts.to_str().expect("a path"),
+        "--output-directory",
+        dir.to_str().expect("a path"),
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let dvi = std::fs::read(dir.join("hello.dvi")).expect("the DVI is there");
+    assert_eq!(dvi[0], 247, "the file starts with pre");
+    assert!(dvi.windows(5).any(|w| w == b"cmr10"), "the font is defined");
+    assert_eq!(&dvi[dvi.len() - 4..], &[223, 223, 223, 223]);
+    assert!(dir.join("hello.log").exists(), "a log is written too");
+}
+
+#[test]
 fn an_unknown_target_is_a_usage_error() {
-    let out = prelum(&["-T", "dvi", "nothing.tex"]);
+    let out = prelum(&["-T", "ps", "nothing.tex"]);
     assert_eq!(out.status.code(), Some(2));
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("-T dvi is not implemented"),
+        String::from_utf8_lossy(&out.stderr).contains("-T ps is not a target"),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
