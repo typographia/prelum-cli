@@ -178,7 +178,7 @@ fn compile(options: &Options) -> u8 {
             Ok(interpreter) => interpreter,
             Err(code) => return code,
         },
-        None => Interpreter::new(CatcodeTable::plain()),
+        None => Interpreter::plain(CatcodeTable::plain()),
     };
     interpreter.set_font_source(Box::new(Files { dirs: dirs.clone() }));
     interpreter.set_file_source(Box::new(Files { dirs: dirs.clone() }));
