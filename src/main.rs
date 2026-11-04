@@ -652,6 +652,7 @@ fn dump_tokens(path: &str) -> std::io::Result<()> {
                 String::from_utf8_lossy(lexer.interner().name(cs))
             ),
             Token::Param(n) => format!("param #{n}"),
+            Token::DontExpand => String::from("marker \\notexpanded:"),
         };
         writeln!(out, "@{:<7} {}", span.start, text)?;
     }
