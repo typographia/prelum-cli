@@ -25,6 +25,10 @@ const INPUTS: &[&str] = &[
     "tex/latex/l3backend",
     "tex/generic/unicode-data",
     "tex/generic/hyphen",
+    // The colour package, which picks its driver through color.cfg.
+    "tex/latex/graphics",
+    "tex/latex/graphics-cfg",
+    "tex/latex/graphics-def",
 ];
 
 /// The metric files a LaTeX document asks for.
@@ -199,6 +203,17 @@ const DOCUMENTS: &[(&str, &str)] = &[
         concat!(
             "\\documentclass{article}\n\\begin{document}\n",
             "The space is~unbreakable and \\verb|~| is a character.\n",
+            "\\end{document}\n",
+        ),
+    ),
+    (
+        // The colour package through dvips.def: every colour is a pair of
+        // `color push`/`color pop` whatsits, so this is the gate on \\special
+        // landing where its node sits.
+        "colour",
+        concat!(
+            "\\documentclass{article}\n\\usepackage{color}\n\\begin{document}\n",
+            "Red \\textcolor{red}{text} and {\\color{blue}blue}.\n",
             "\\end{document}\n",
         ),
     ),
