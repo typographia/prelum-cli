@@ -1,0 +1,260 @@
+//! The article gate: `\documentclass{article}` from source to DVI.
+//!
+//! This is the M4 exit criterion, as far as one document can be: the port
+//! dumps a format from the LaTeX sources, loads it, sets a document, and
+//! writes the same DVI as `pdflatex -output-format=dvi`.  What is compared
+//! is every command and operand; byte offsets and font numbers are not,
+//! because they follow from the preamble comment's length and from the
+//! order the format happened to allocate fonts in.
+//!
+//! The format takes forty seconds to dump in a debug build, so it is built
+//! once into the target directory and reused.  Delete that file to force a
+//! rebuild.
+//!
+//! Everything here is skipped when the TeX Live tree or `pdflatex` is
+//! absent: the test is a gate, not a dependency.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+/// The directories the LaTeX sources live in, in the order they are added
+/// to the search path.
+const INPUTS: &[&str] = &[
+    "tex/latex/base",
+    "tex/latex/l3kernel",
+    "tex/latex/l3backend",
+    "tex/generic/unicode-data",
+    "tex/generic/hyphen",
+];
+
+/// The metric files a LaTeX document asks for.
+const FONTS: &[&str] = &[
+    "fonts/tfm/public/cm",
+    "fonts/tfm/public/latex-fonts",
+    // The T1 fonts LaTeX probes for at \begin{document}.
+    "fonts/tfm/jknappen/ec",
+];
+
+/// Where the TeX Live tree is, if it is anywhere.
+fn texlive() -> Option<PathBuf> {
+    let root = PathBuf::from("/usr/share/texlive/texmf-dist");
+    let latex = root.join("tex/latex/base/latex.ltx");
+    latex.exists().then_some(root)
+}
+
+/// A directory of its own, emptied first.
+fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("prelum-article-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("a scratch directory");
+    dir
+}
+
+/// The argument that puts a tree directory on the search path.
+fn search(dirs: &[&str], root: &Path, flag: &str) -> Vec<String> {
+    dirs.iter()
+        .flat_map(|dir| {
+            [
+                flag.to_string(),
+                root.join(dir).to_string_lossy().into_owned(),
+            ]
+        })
+        .collect()
+}
+
+/// The dumped format, built once and then reused.
+///
+/// The cache is rebuilt when either source changes: `latex.ltx`, and the
+/// test binary, which changes whenever the engine does.  A format is a
+/// memory image, so an engine that grew a primitive cannot read an older
+/// one -- `prelum-format` refuses it by hash, and this rebuilds it instead
+/// of failing.
+fn format(root: &Path) -> PathBuf {
+    let cache = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let format = cache.join("latex.fmt");
+    let latex = root.join("tex/latex/base/latex.ltx");
+    let newer = |than: &Path| {
+        std::fs::metadata(than)
+            .and_then(|file| file.modified())
+            .ok()
+    };
+    let built = newer(&format);
+    let stale = match built {
+        None => true,
+        Some(built) => [
+            latex.clone(),
+            std::env::current_exe().expect("the test binary"),
+        ]
+        .iter()
+        .any(|source| newer(source).is_some_and(|source| source > built)),
+    };
+    if !stale {
+        return format;
+    }
+    std::fs::create_dir_all(&cache).expect("the target directory");
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_prelum"));
+    command
+        .arg("-ini")
+        .arg(&latex)
+        .args(["--output-directory", &cache.to_string_lossy()]);
+    command.args(search(INPUTS, root, "--input-dir"));
+    command.args(search(FONTS, root, "--font-dir"));
+    let run = command.output().expect("the binary runs");
+    assert!(
+        run.status.success(),
+        "the format does not build: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(format.exists(), "\\dump wrote no format");
+    format
+}
+
+/// Every page's commands, `bop` through `eop`, without byte offsets.
+///
+/// dvitype prints one line per command with the byte offset first; the
+/// offsets differ between the two writers because the preamble comment is a
+/// different length, so they are stripped.  Font numbers are replaced with
+/// `N` for the same reason: the format allocates them in its own order.
+fn commands(dvi: &Path) -> Vec<String> {
+    let run = Command::new("dvitype")
+        .arg(dvi)
+        .stderr(Stdio::null())
+        .output()
+        .expect("dvitype runs");
+    assert!(run.status.success(), "dvitype rejects {}", dvi.display());
+    String::from_utf8_lossy(&run.stdout)
+        .lines()
+        .filter_map(|line| {
+            let (offset, rest) = line.split_once(": ")?;
+            offset.parse::<u32>().ok()?;
+            Some(normalize(rest))
+        })
+        .collect()
+}
+
+/// Replace the things that are allowed to differ.
+fn normalize(line: &str) -> String {
+    if let Some(rest) = line.strip_prefix("fntdef") {
+        // `fntdef1 31: cmr10` -- the width of the id varies with the opcode.
+        let rest = rest.split_once(' ').map_or(rest, |(_, tail)| tail);
+        let name = rest.split_once(": ").map_or(rest, |(_, tail)| tail);
+        return format!("fntdef N: {name}");
+    }
+    if let Some(rest) = line.strip_prefix("fntnum") {
+        let name = rest.split_once(' ').map_or("", |(_, tail)| tail);
+        return format!("fntnumN {name}");
+    }
+    line.to_string()
+}
+
+/// The documents the gate runs.  `hello` is the smallest one that can be
+/// called a LaTeX document; `article` adds the machinery a real one uses --
+/// a section heading, a font change and a list, which between them need
+/// `\parshape`, `\hangindent` and the group stack.
+const DOCUMENTS: &[(&str, &str)] = &[
+    (
+        "hello",
+        "\\documentclass{article}\n\\begin{document}\nHello, world.\n\\end{document}\n",
+    ),
+    (
+        "article",
+        concat!(
+            "\\documentclass{article}\n\\begin{document}\n",
+            "\\section{Introduction}\n",
+            "Hello, \\textbf{world}.\n",
+            "\\begin{itemize}\n\\item One\n\\item Two\n\\end{itemize}\n",
+            "\\end{document}\n",
+        ),
+    ),
+];
+
+/// Run the port on one document and return the DVI's path.
+fn port_dvi(name: &str, body: &str, root: &Path, dir: &Path, format: &Path) -> PathBuf {
+    let tex = dir.join(format!("{name}.tex"));
+    std::fs::write(&tex, body).expect("the document is written");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_prelum"));
+    command
+        .arg(&tex)
+        .args(["-T", "dvi", "--output-directory"])
+        .arg(dir)
+        .args(["--format"])
+        .arg(format);
+    command.args(search(INPUTS, root, "--input-dir"));
+    command.args(search(FONTS, root, "--font-dir"));
+    let run = command.output().expect("the binary runs");
+    assert_eq!(
+        run.status.code(),
+        Some(0),
+        "{name}: the port failed: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    dir.join(format!("{name}.dvi"))
+}
+
+#[test]
+fn a_latex_document_sets_the_same_page_as_pdflatex() {
+    let Some(root) = texlive() else {
+        return;
+    };
+    if Command::new("pdflatex").arg("--version").output().is_err() {
+        return;
+    }
+
+    let format = format(&root);
+    for (name, body) in DOCUMENTS {
+        let dir = scratch(name);
+        let port = port_dvi(name, body, &root, &dir, &format);
+
+        let reference = Command::new("pdflatex")
+            .current_dir(&dir)
+            .args([
+                "-interaction=batchmode",
+                "-output-format=dvi",
+                "-jobname=reference",
+                &format!("{name}.tex"),
+            ])
+            .output()
+            .expect("pdflatex runs");
+        assert!(
+            reference.status.success(),
+            "{name}: pdflatex failed: {}",
+            String::from_utf8_lossy(&reference.stdout)
+        );
+
+        let port = commands(&port);
+        let reference = commands(&dir.join("reference.dvi"));
+        assert!(!port.is_empty(), "{name}: the port wrote no page");
+        assert_eq!(
+            port.len(),
+            reference.len(),
+            "{name}: the port wrote {} commands and pdflatex {}\n\
+             port: {port:#?}\nreference: {reference:#?}",
+            port.len(),
+            reference.len()
+        );
+        for (at, (got, want)) in port.iter().zip(&reference).enumerate() {
+            assert_eq!(
+                got, want,
+                "{name}: command {at} differs\nport: {port:#?}\nreference: {reference:#?}"
+            );
+        }
+
+        // The exit criterion's second half: a driver accepts the file.
+        // dvipdfmx is the one the roadmap names.
+        if Command::new("dvipdfmx").arg("--version").output().is_ok() {
+            let accepted = Command::new("dvipdfmx")
+                .current_dir(&dir)
+                .args(["-q", "-o", "out.pdf", &format!("{name}.dvi")])
+                .output()
+                .expect("dvipdfmx runs");
+            assert!(
+                accepted.status.success(),
+                "{name}: dvipdfmx rejects the DVI: {}",
+                String::from_utf8_lossy(&accepted.stderr)
+            );
+            let pdf = std::fs::read(dir.join("out.pdf")).expect("dvipdfmx wrote a PDF");
+            assert!(pdf.starts_with(b"%PDF-"), "{name}: the output is a PDF");
+        }
+    }
+}

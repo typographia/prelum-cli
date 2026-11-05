@@ -89,6 +89,11 @@ struct Options {
     input_dirs: Vec<PathBuf>,
     /// A dumped format to load before the document, if `--format` said.
     format: Option<PathBuf>,
+    /// Start as iniTeX does -- every parameter zero and every character
+    /// "other" -- instead of in the state plain.tex leaves behind, if `-ini`
+    /// said.  Building a format is the reason this exists: latex.ltx tests
+    /// for it before it trusts the engine.
+    ini: bool,
     /// What to write: the scene as SVG, or the page list as DVI.
     target: Target,
 }
@@ -104,6 +109,7 @@ impl Options {
             font_dirs: Vec::new(),
             input_dirs: Vec::new(),
             format: None,
+            ini: false,
             target: Target::Svg,
         };
         let mut at = 0;
@@ -131,6 +137,7 @@ impl Options {
                 "--format" => {
                     options.format = Some(PathBuf::from(take(args, &mut at, "--format")?));
                 }
+                "-ini" | "--ini" => options.ini = true,
                 "-T" => {
                     let target = take(args, &mut at, "-T")?;
                     options.target = match target.as_str() {
@@ -202,6 +209,10 @@ fn compile(options: &Options) -> u8 {
             Ok(interpreter) => interpreter,
             Err(code) => return code,
         },
+        // iniTeX fills the tables and nothing else: every parameter is zero
+        // and every character is "other", which is the state latex.ltx tests
+        // for before it trusts the engine (latex.ltx:98).
+        None if options.ini => Interpreter::new(CatcodeTable::initex()),
         None => Interpreter::plain(CatcodeTable::plain()),
     };
     interpreter.set_font_source(Box::new(Files { dirs: dirs.clone() }));
@@ -546,6 +557,7 @@ fn usage() {
          \x20   --font-dir DIR          where NAME.tfm and NAME.pfb live\n\
          \x20   --input-dir DIR         where \\input and \\openin look first\n\
          \x20   --format FILE           load a dumped format first\n\
+         \x20   -ini                    start as iniTeX, to build a format\n\
          \x20   -h, --help              this message\n\
          \n\
          \x20   prelum tokens FILE       print the token stream of FILE\n\
