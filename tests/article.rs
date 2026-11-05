@@ -167,6 +167,41 @@ const DOCUMENTS: &[(&str, &str)] = &[
             "\\end{document}\n",
         ),
     ),
+    (
+        "lists",
+        concat!(
+            "\\documentclass{article}\n\\begin{document}\n",
+            "\\begin{quote}\nA quotation.\\end{quote}\n",
+            "\\begin{enumerate}\n\\item One\n\\item Two\n\\end{enumerate}\n",
+            "\\begin{description}\n\\item[Term] Its meaning.\n\\end{description}\n",
+            "\\end{document}\n",
+        ),
+    ),
+    (
+        "pages",
+        concat!(
+            "\\documentclass{article}\n\\begin{document}\n",
+            "First page.\n\\newpage\n",
+            "Second page.\n",
+            "\\end{document}\n",
+        ),
+    ),
+    (
+        "verb",
+        concat!(
+            "\\documentclass{article}\n\\begin{document}\n",
+            "Some \\verb|verbatim & text| here.\n",
+            "\\end{document}\n",
+        ),
+    ),
+    (
+        "active",
+        concat!(
+            "\\documentclass{article}\n\\begin{document}\n",
+            "The space is~unbreakable and \\verb|~| is a character.\n",
+            "\\end{document}\n",
+        ),
+    ),
 ];
 
 /// Run the port on one document and return the DVI's path.
