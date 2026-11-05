@@ -87,6 +87,10 @@ struct Options {
     font_dirs: Vec<PathBuf>,
     /// Where `\input` and `\openin` look first.
     input_dirs: Vec<PathBuf>,
+    /// Font map files: which program a TeX font name is drawn from.
+    map_files: Vec<PathBuf>,
+    /// Where the encoding files a map line names are looked for.
+    encoding_dirs: Vec<PathBuf>,
     /// A dumped format to load before the document, if `--format` said.
     format: Option<PathBuf>,
     /// Start as iniTeX does -- every parameter zero and every character
@@ -108,6 +112,8 @@ impl Options {
             directory: None,
             font_dirs: Vec::new(),
             input_dirs: Vec::new(),
+            map_files: Vec::new(),
+            encoding_dirs: Vec::new(),
             format: None,
             ini: false,
             target: Target::Svg,
@@ -133,6 +139,18 @@ impl Options {
                     options
                         .input_dirs
                         .push(PathBuf::from(take(args, &mut at, "--input-dir")?));
+                }
+                "--map-file" => {
+                    options
+                        .map_files
+                        .push(PathBuf::from(take(args, &mut at, "--map-file")?));
+                }
+                "--encoding-dir" => {
+                    options.encoding_dirs.push(PathBuf::from(take(
+                        args,
+                        &mut at,
+                        "--encoding-dir",
+                    )?));
                 }
                 "--format" => {
                     options.format = Some(PathBuf::from(take(args, &mut at, "--format")?));
@@ -242,7 +260,8 @@ fn compile(options: &Options) -> u8 {
     }
 
     let scene = scene_of(&interpreter);
-    let Some(library) = library(&scene, &dirs) else {
+    let map = font_map(&options.map_files);
+    let Some(library) = library(&scene, &dirs, &map, &options.encoding_dirs) else {
         return IO;
     };
 
@@ -466,25 +485,61 @@ fn scene_of(interpreter: &Interpreter) -> Scene {
     scene
 }
 
+/// The entries of every `--map-file`, in the order they were given.
+fn font_map(files: &[PathBuf]) -> prelum_font_tfm::Map {
+    let mut map = prelum_font_tfm::Map::new();
+    for file in files {
+        match std::fs::read_to_string(file) {
+            Ok(text) => map.parse(&text),
+            Err(error) => eprintln!("prelum: {}: {error}", file.display()),
+        }
+    }
+    map
+}
+
 /// The programs the scene's fonts need, or `None` when one is missing.
-fn library(scene: &Scene, dirs: &[PathBuf]) -> Option<Library> {
+///
+/// A map entry decides the file name and the encoding when there is one; a
+/// font the map does not know is looked for as `NAME.pfb`, which is what a
+/// document with no map file gets.
+fn library(
+    scene: &Scene,
+    dirs: &[PathBuf],
+    map: &prelum_font_tfm::Map,
+    encoding_dirs: &[PathBuf],
+) -> Option<Library> {
     let mut library = Library::new();
     for font in scene.fonts() {
         if library.get(&font.name).is_some() {
             continue;
         }
-        let Some(program) = read(dirs, &font.name, "pfb") else {
-            eprintln!(
-                "prelum: cannot find {}.pfb",
-                String::from_utf8_lossy(&font.name)
-            );
+        let entry = map.get(&font.name);
+        let file = match entry {
+            Some(entry) => entry.file.clone(),
+            None => format!("{}.pfb", String::from_utf8_lossy(&font.name)),
+        };
+        let Some(program) = read_named(dirs, &file) else {
+            eprintln!("prelum: cannot find {file}");
             return None;
         };
-        if let Err(error) = library.insert(&font.name, &program) {
-            eprintln!(
-                "prelum: {}.pfb: {error}",
-                String::from_utf8_lossy(&font.name)
-            );
+        let encoding = entry
+            .and_then(|entry| entry.encoding.as_deref())
+            .map(|name| {
+                let data = read_named(encoding_dirs, name);
+                match data {
+                    Some(data) => prelum_font_tfm::Encoding::parse(&data),
+                    None => {
+                        eprintln!("prelum: cannot find {name}");
+                        prelum_font_tfm::Encoding::parse(b"")
+                    }
+                }
+            });
+        let inserted = match &encoding {
+            Some(encoding) => library.insert_with_encoding(&font.name, &program, encoding.names()),
+            None => library.insert(&font.name, &program),
+        };
+        if let Err(error) = inserted {
+            eprintln!("prelum: {file}: {error}");
             return None;
         }
     }
@@ -494,9 +549,14 @@ fn library(scene: &Scene, dirs: &[PathBuf]) -> Option<Library> {
 /// `NAME.ext` in the first directory that has it.
 fn read(dirs: &[PathBuf], name: &[u8], extension: &str) -> Option<Vec<u8>> {
     let name = std::str::from_utf8(name).ok()?;
+    read_named(dirs, &format!("{name}.{extension}"))
+}
+
+/// A file name, as a map or an encoding file writes it, in the first
+/// directory that has it.
+fn read_named(dirs: &[PathBuf], file: &str) -> Option<Vec<u8>> {
     for dir in dirs {
-        let path = dir.join(format!("{name}.{extension}"));
-        if let Ok(data) = std::fs::read(path) {
+        if let Ok(data) = std::fs::read(dir.join(file)) {
             return Some(data);
         }
     }
@@ -556,6 +616,8 @@ fn usage() {
          \x20   --output-directory DIR  where they go\n\
          \x20   --font-dir DIR          where NAME.tfm and NAME.pfb live\n\
          \x20   --input-dir DIR         where \\input and \\openin look first\n\
+         \x20   --map-file FILE         which program a font name is drawn from\n\
+         \x20   --encoding-dir DIR      where a map line's .enc files live\n\
          \x20   --format FILE           load a dumped format first\n\
          \x20   -ini                    start as iniTeX, to build a format\n\
          \x20   -h, --help              this message\n\
