@@ -140,3 +140,89 @@ fn a_map_line_that_names_a_missing_file_is_an_error() {
         String::from_utf8_lossy(&run.stderr)
     );
 }
+
+/// The Latin Modern OpenType program, if the system has one.
+fn opentype() -> Option<PathBuf> {
+    let path = PathBuf::from("/usr/share/texmf/fonts/opentype/public/lm/lmroman10-regular.otf");
+    path.exists().then_some(path)
+}
+
+#[test]
+fn an_opentype_program_is_drawn_as_outlines() {
+    let Some(root) = texlive() else {
+        return;
+    };
+    let Some(program) = opentype() else {
+        return;
+    };
+    let dir = scratch("opentype");
+    document(&dir);
+    std::fs::write(
+        dir.join("otf.map"),
+        "cmr10 LMROMAN10 <lmroman10-regular.otf\n",
+    )
+    .expect("a map");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_prelum"))
+        .current_dir(&dir)
+        .args(["-T", "svg", "--outlines", "-o", "otf.svg"])
+        .args(["--font-dir"])
+        .arg(root.join("fonts/tfm/public/cm"))
+        .args(["--font-dir"])
+        .arg(program.parent().expect("a directory"))
+        .args(["--map-file"])
+        .arg(dir.join("otf.map"))
+        .arg("a.tex")
+        .output()
+        .expect("the binary runs");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let plain = svg(&dir, "otf");
+    let text = String::from_utf8(plain.clone()).expect("the SVG is text");
+    assert!(text.contains("<use "), "the glyph is placed as a use");
+    assert!(!text.contains("@font-face"), "no font is embedded");
+    assert!(text.contains("<path id="), "the glyph has an outline");
+
+    // The same program through an encoding that calls code 65 `B`: the name
+    // is what selects the glyph, so the drawing must change.
+    let mut names = vec!["/.notdef"; 256];
+    names[65] = "/B";
+    std::fs::write(
+        dir.join("swap.enc"),
+        format!("/TestEncoding [\n{}\n] def\n", names.join("\n")),
+    )
+    .expect("an encoding");
+    std::fs::write(
+        dir.join("swap.map"),
+        "cmr10 LMROMAN10 <swap.enc <lmroman10-regular.otf\n",
+    )
+    .expect("a map");
+    let swapped = Command::new(env!("CARGO_BIN_EXE_prelum"))
+        .current_dir(&dir)
+        .args(["-T", "svg", "--outlines", "-o", "swapped.svg"])
+        .args(["--font-dir"])
+        .arg(root.join("fonts/tfm/public/cm"))
+        .args(["--font-dir"])
+        .arg(program.parent().expect("a directory"))
+        .args(["--encoding-dir"])
+        .arg(&dir)
+        .args(["--map-file"])
+        .arg(dir.join("swap.map"))
+        .arg("a.tex")
+        .output()
+        .expect("the binary runs");
+    assert!(
+        swapped.status.success(),
+        "{}",
+        String::from_utf8_lossy(&swapped.stderr)
+    );
+    assert_ne!(
+        plain,
+        svg(&dir, "swapped"),
+        "the encoding selects the glyph"
+    );
+}

@@ -23,9 +23,10 @@ use std::process::ExitCode;
 
 use prelum_box::Node;
 use prelum_expand::{FileSource, FontSource, Interpreter, Stop};
+use prelum_font_otf::Font as OpenType;
 use prelum_input::{BytesSource, Catcode, CatcodeTable, Lexer, Token};
 use prelum_scene::{Font, Scene};
-use prelum_type1::Library;
+use prelum_type1::{Library, Path as GlyphPath};
 
 /// Exit codes, as `docs/07-spec.md` 10.1 gives them.
 const OK: u8 = 0;
@@ -91,6 +92,8 @@ struct Options {
     map_files: Vec<PathBuf>,
     /// Where the encoding files a map line names are looked for.
     encoding_dirs: Vec<PathBuf>,
+    /// Draw each glyph as a path instead of embedding a font.
+    outlines: bool,
     /// A dumped format to load before the document, if `--format` said.
     format: Option<PathBuf>,
     /// Start as iniTeX does -- every parameter zero and every character
@@ -114,6 +117,7 @@ impl Options {
             input_dirs: Vec::new(),
             map_files: Vec::new(),
             encoding_dirs: Vec::new(),
+            outlines: false,
             format: None,
             ini: false,
             target: Target::Svg,
@@ -155,6 +159,7 @@ impl Options {
                 "--format" => {
                     options.format = Some(PathBuf::from(take(args, &mut at, "--format")?));
                 }
+                "--outlines" => options.outlines = true,
                 "-ini" | "--ini" => options.ini = true,
                 "-T" => {
                     let target = take(args, &mut at, "-T")?;
@@ -261,24 +266,34 @@ fn compile(options: &Options) -> u8 {
 
     let scene = scene_of(&interpreter);
     let map = font_map(&options.map_files);
-    let Some(library) = library(&scene, &dirs, &map, &options.encoding_dirs) else {
-        return IO;
-    };
 
     let mut svg = String::new();
-    let warnings = match prelum_svg::write_embedded(&scene, &library, &mut svg) {
-        Ok(warnings) => warnings,
-        Err(error) => {
+    if options.outlines {
+        let Some(fonts) = Fonts::load(&scene, &dirs, &map, &options.encoding_dirs) else {
+            return IO;
+        };
+        if let Err(error) = prelum_svg::write_outlines(&scene, &fonts, &mut svg) {
             eprintln!("prelum: {error}");
             return TYPESET;
         }
-    };
-    for warning in &warnings {
-        match warning {
-            prelum_svg::Warning::RestrictedFont { font } => eprintln!(
-                "prelum: {} is marked restricted; its text is drawn as outlines",
-                String::from_utf8_lossy(font)
-            ),
+    } else {
+        let Some(library) = library(&scene, &dirs, &map, &options.encoding_dirs) else {
+            return IO;
+        };
+        let warnings = match prelum_svg::write_embedded(&scene, &library, &mut svg) {
+            Ok(warnings) => warnings,
+            Err(error) => {
+                eprintln!("prelum: {error}");
+                return TYPESET;
+            }
+        };
+        for warning in &warnings {
+            match warning {
+                prelum_svg::Warning::RestrictedFont { font } => eprintln!(
+                    "prelum: {} is marked restricted; its text is drawn as outlines",
+                    String::from_utf8_lossy(font)
+                ),
+            }
         }
     }
 
@@ -497,30 +512,34 @@ fn font_map(files: &[PathBuf]) -> prelum_font_tfm::Map {
     map
 }
 
-/// The programs the scene's fonts need, or `None` when one is missing.
+/// One font the scene draws with: its TeX name, the program file the map
+/// names, and the encoding the map names, if it names one.
+struct Resolved {
+    name: Box<[u8]>,
+    file: String,
+    encoding: Option<Vec<Option<Box<[u8]>>>>,
+}
+
+/// The programs the scene's fonts need, in the order the scene first uses
+/// them.
 ///
 /// A map entry decides the file name and the encoding when there is one; a
 /// font the map does not know is looked for as `NAME.pfb`, which is what a
 /// document with no map file gets.
-fn library(
+fn resolve(
     scene: &Scene,
-    dirs: &[PathBuf],
     map: &prelum_font_tfm::Map,
     encoding_dirs: &[PathBuf],
-) -> Option<Library> {
-    let mut library = Library::new();
+) -> Option<Vec<Resolved>> {
+    let mut resolved: Vec<Resolved> = Vec::new();
     for font in scene.fonts() {
-        if library.get(&font.name).is_some() {
+        if resolved.iter().any(|known| known.name == font.name) {
             continue;
         }
         let entry = map.get(&font.name);
         let file = match entry {
             Some(entry) => entry.file.clone(),
             None => format!("{}.pfb", String::from_utf8_lossy(&font.name)),
-        };
-        let Some(program) = read_named(dirs, &file) else {
-            eprintln!("prelum: cannot find {file}");
-            return None;
         };
         let encoding = entry
             .and_then(|entry| entry.encoding.as_deref())
@@ -533,17 +552,139 @@ fn library(
                         prelum_font_tfm::Encoding::parse(b"")
                     }
                 }
-            });
-        let inserted = match &encoding {
-            Some(encoding) => library.insert_with_encoding(&font.name, &program, encoding.names()),
-            None => library.insert(&font.name, &program),
+            })
+            .map(|encoding| encoding.names().to_vec());
+        resolved.push(Resolved {
+            name: font.name.clone(),
+            file,
+            encoding,
+        });
+    }
+    Some(resolved)
+}
+
+/// Whether a program file is an OpenType font rather than a Type1 one.
+fn is_opentype(file: &str) -> bool {
+    let lower = file.to_ascii_lowercase();
+    [".otf", ".ttf", ".ttc"]
+        .iter()
+        .any(|extension| lower.ends_with(extension))
+}
+
+/// The Type1 programs the scene's fonts need, or `None` when one is missing.
+fn library(
+    scene: &Scene,
+    dirs: &[PathBuf],
+    map: &prelum_font_tfm::Map,
+    encoding_dirs: &[PathBuf],
+) -> Option<Library> {
+    let mut library = Library::new();
+    for resolved in resolve(scene, map, encoding_dirs)? {
+        let Some(program) = read_named(dirs, &resolved.file) else {
+            eprintln!("prelum: cannot find {}", resolved.file);
+            return None;
+        };
+        let inserted = match &resolved.encoding {
+            Some(encoding) => library.insert_with_encoding(&resolved.name, &program, encoding),
+            None => library.insert(&resolved.name, &program),
         };
         if let Err(error) = inserted {
-            eprintln!("prelum: {file}: {error}");
+            eprintln!("prelum: {}: {error}", resolved.file);
             return None;
         }
     }
     Some(library)
+}
+
+/// The programs the scene's fonts need, each read as the format its file
+/// names: a Type1 program or an OpenType font.
+struct Fonts {
+    fonts: Vec<FontEntry>,
+}
+
+/// One program: the TeX name it is known by, and what it parsed to.
+struct FontEntry {
+    name: Box<[u8]>,
+    program: Program,
+    encoding: Option<Vec<Option<Box<[u8]>>>>,
+}
+
+/// The two outline formats the driver can read.
+enum Program {
+    /// A Type1 charstring program.
+    Type1(prelum_type1::Type1),
+    /// An OpenType font, whose shape is `glyf` or `CFF `.
+    OpenType(OpenType),
+}
+
+impl Fonts {
+    /// Read every program the scene needs.
+    ///
+    /// # Errors
+    ///
+    /// A missing file or a program neither reader understands is reported and
+    /// ends the load with `None`.
+    fn load(
+        scene: &Scene,
+        dirs: &[PathBuf],
+        map: &prelum_font_tfm::Map,
+        encoding_dirs: &[PathBuf],
+    ) -> Option<Fonts> {
+        let mut fonts = Fonts { fonts: Vec::new() };
+        for resolved in resolve(scene, map, encoding_dirs)? {
+            let Some(program) = read_named(dirs, &resolved.file) else {
+                eprintln!("prelum: cannot find {}", resolved.file);
+                return None;
+            };
+            let program = if is_opentype(&resolved.file) {
+                match OpenType::parse(&program) {
+                    Ok(font) => Program::OpenType(font),
+                    Err(error) => {
+                        eprintln!("prelum: {}: {error}", resolved.file);
+                        return None;
+                    }
+                }
+            } else {
+                match prelum_type1::Type1::parse(&program) {
+                    Ok(mut font) => {
+                        if let Some(encoding) = &resolved.encoding {
+                            font.set_encoding(encoding);
+                        }
+                        Program::Type1(font)
+                    }
+                    Err(error) => {
+                        eprintln!("prelum: {}: {error}", resolved.file);
+                        return None;
+                    }
+                }
+            };
+            fonts.fonts.push(FontEntry {
+                name: resolved.name,
+                program,
+                encoding: resolved.encoding,
+            });
+        }
+        Some(fonts)
+    }
+}
+
+impl prelum_svg::Glyphs for Fonts {
+    fn outline(&self, font: &Font, code: u32) -> Option<GlyphPath> {
+        let entry = self
+            .fonts
+            .iter()
+            .find(|entry| entry.name.as_ref() == font.name.as_ref())?;
+        match &entry.program {
+            Program::Type1(type1) => type1.outline(code, font.size).ok().flatten(),
+            Program::OpenType(otf) => {
+                let glyph = match &entry.encoding {
+                    Some(names) => otf.glyph_id(names.get(code as usize)?.as_deref()?),
+                    None => otf.glyph_id_for_char(char::from_u32(code)?),
+                }?;
+                otf.outline(glyph, font.size).ok().flatten()
+            }
+        }
+    }
 }
 
 /// `NAME.ext` in the first directory that has it.
@@ -618,6 +759,7 @@ fn usage() {
          \x20   --input-dir DIR         where \\input and \\openin look first\n\
          \x20   --map-file FILE         which program a font name is drawn from\n\
          \x20   --encoding-dir DIR      where a map line's .enc files live\n\
+         \x20   --outlines              draw each glyph as a path, embed no font\n\
          \x20   --format FILE           load a dumped format first\n\
          \x20   -ini                    start as iniTeX, to build a format\n\
          \x20   -h, --help              this message\n\

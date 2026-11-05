@@ -16,6 +16,7 @@ prelum-box = { path = "../prelum-box" }
 prelum-expand = { path = "../prelum-expand" }
 prelum-dvi = { path = "../prelum-dvi" }
 prelum-font-tfm = { path = "../prelum-font-tfm" }
+prelum-font-otf = { path = "../prelum-font-otf" }
 prelum-format = { path = "../prelum-format" }
 prelum-input = { path = "../prelum-input" }
 prelum-scene = { path = "../prelum-scene" }
