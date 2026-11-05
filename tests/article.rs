@@ -29,6 +29,26 @@ const INPUTS: &[&str] = &[
     "tex/latex/graphics",
     "tex/latex/graphics-cfg",
     "tex/latex/graphics-def",
+    "tex/latex/xcolor",
+    // The pgf system, which TikZ is built on.
+    "tex/generic/pgf/utilities",
+    "tex/generic/pgf/math",
+    "tex/generic/pgf/systemlayer",
+    "tex/generic/pgf/basiclayer",
+    "tex/generic/pgf/frontendlayer",
+    "tex/generic/pgf/frontendlayer/tikz",
+    "tex/generic/pgf/frontendlayer/tikz/libraries",
+    "tex/generic/pgf/modules",
+    "tex/generic/pgf/libraries",
+    "tex/latex/pgf/frontendlayer",
+    "tex/latex/pgf/basiclayer",
+    "tex/latex/pgf/systemlayer",
+    "tex/latex/pgf/utilities",
+    "tex/latex/pgf/math",
+    "tex/latex/pgf/compatibility",
+    "tex/latex/amsmath",
+    "tex/latex/amsfonts",
+    "tex/latex/tools",
 ];
 
 /// The metric files a LaTeX document asks for.
@@ -217,6 +237,18 @@ const DOCUMENTS: &[(&str, &str)] = &[
             "\\end{document}\n",
         ),
     ),
+    (
+        // TikZ loads pgfkeys, pgfmath and the whole pgf core through a
+        // document-time \usepackage.  A picture then goes out as pgf's own
+        // `pgf` whatsits, which is the gate on \special contents and on the
+        // arithmetic the coordinates are scanned with.
+        "tikz",
+        concat!(
+            "\\documentclass{article}\n\\usepackage{tikz}\n\\begin{document}\n",
+            "\\begin{tikzpicture}\n\\draw (0,0) -- (1,1);\n\\end{tikzpicture}\n",
+            "\\end{document}\n",
+        ),
+    ),
 ];
 
 /// Run the port on one document and return the DVI's path.
@@ -242,6 +274,55 @@ fn port_dvi(name: &str, body: &str, root: &Path, dir: &Path, format: &Path) -> P
     dir.join(format!("{name}.dvi"))
 }
 
+/// What `dvisvgm` draws from a DVI.  `--no-fonts` asks for paths instead of
+/// font elements, so the file does not depend on where dvisvgm finds fonts.
+fn svg(dir: &Path, stem: &str, dvi: &Path) -> Vec<u8> {
+    let out = dir.join(format!("{stem}.svg"));
+    let run = Command::new("dvisvgm")
+        .args(["--no-fonts", "-o"])
+        .arg(&out)
+        .arg(dvi)
+        .output()
+        .expect("dvisvgm runs");
+    assert!(run.status.success(), "dvisvgm rejects {}", dvi.display());
+    std::fs::read(&out).expect("dvisvgm wrote an SVG")
+}
+
+/// Drop the font number from a glyph id: dvisvgm numbers the fonts in the
+/// order the DVI defines them, which the format is free to choose
+/// differently.  The comparison above already says which font each glyph
+/// came from, so only the picture is left to check here.
+///
+/// The definitions are then sorted: they are a set, and their order is the
+/// font numbering again.  Everything else keeps its order, so the sequence
+/// of `use` elements -- the drawing itself -- is still compared.
+fn unnumbered(svg: &[u8]) -> String {
+    let text = String::from_utf8_lossy(svg);
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        out.push(c);
+        if c != 'g' {
+            continue;
+        }
+        let mut digits = String::new();
+        while chars.peek().is_some_and(char::is_ascii_digit) {
+            digits.push(chars.next().expect("a digit"));
+        }
+        // `g<font>-<code>`: keep the hyphen, drop the number.  Anything else
+        // that happens to start with a g keeps what it had.
+        if digits.is_empty() || chars.peek() != Some(&'-') {
+            out.push_str(&digits);
+        }
+    }
+    let (defs, rest): (Vec<&str>, Vec<&str>) = out
+        .lines()
+        .partition(|line| line.starts_with("<path id='g-"));
+    let mut defs = defs;
+    defs.sort_unstable();
+    format!("{}\n{}", rest.join("\n"), defs.join("\n"))
+}
+
 #[test]
 fn a_latex_document_sets_the_same_page_as_pdflatex() {
     let Some(root) = texlive() else {
@@ -254,7 +335,7 @@ fn a_latex_document_sets_the_same_page_as_pdflatex() {
     let format = format(&root);
     for (name, body) in DOCUMENTS {
         let dir = scratch(name);
-        let port = port_dvi(name, body, &root, &dir, &format);
+        let dvi = port_dvi(name, body, &root, &dir, &format);
 
         let reference = Command::new("pdflatex")
             .current_dir(&dir)
@@ -272,7 +353,7 @@ fn a_latex_document_sets_the_same_page_as_pdflatex() {
             String::from_utf8_lossy(&reference.stdout)
         );
 
-        let port = commands(&port);
+        let port = commands(&dvi);
         let reference = commands(&dir.join("reference.dvi"));
         assert!(!port.is_empty(), "{name}: the port wrote no page");
         assert_eq!(
@@ -288,6 +369,17 @@ fn a_latex_document_sets_the_same_page_as_pdflatex() {
                 got, want,
                 "{name}: command {at} differs\nport: {port:#?}\nreference: {reference:#?}"
             );
+        }
+
+        // The exit criterion's third half: a renderer draws the same
+        // picture from the two files.  The TikZ figure is the one that
+        // matters, but every document goes through it -- a special in the
+        // wrong place changes the drawing without changing the commands
+        // the comparison above looks at.
+        if Command::new("dvisvgm").arg("--version").output().is_ok() {
+            let ours = unnumbered(&svg(&dir, "port", &dvi));
+            let theirs = unnumbered(&svg(&dir, "reference", &dir.join("reference.dvi")));
+            assert_eq!(ours, theirs, "{name}: dvisvgm draws a different picture");
         }
 
         // The exit criterion's second half: a driver accepts the file.
