@@ -324,13 +324,12 @@ fn write_dvi(options: &Options, input: &Path, interpreter: &Interpreter, stop: S
             _ => None,
         })
         .collect();
-    let mut counts = [0i32; 10];
-    for (i, slot) in counts.iter_mut().enumerate() {
-        *slot = eqtb.count(u16::try_from(i).expect("ten counters"));
-    }
+    // The counters each page recorded at shipout, not the ones left at the end
+    // of the run (tex.web:12650).
+    let counts = interpreter.page_counts();
     let comment = format!("prelum {}", env!("CARGO_PKG_VERSION"));
     let fonts = DviFonts { eqtb };
-    let bytes = prelum_dvi::write(&pages, &fonts, comment.as_bytes(), &counts);
+    let bytes = prelum_dvi::write(&pages, &fonts, comment.as_bytes(), counts);
 
     let output = output_path(options, input, "dvi");
     if let Some(parent) = output.parent() {
