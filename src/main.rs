@@ -9,6 +9,11 @@
 //! shapes, in every `--font-dir`, then in `$PRELUM_FONTS`, then next to the
 //! document.  There is no font map file yet and no cache: the name a TFM has
 //! is the name the font program has.
+//!
+//! `\input` and `\openin` search `--input-dir`, then `$PRELUM_INPUTS`, then
+//! the document's own directory.  The two searches are separate because a
+//! TeX installation keeps them apart: metrics and shapes under `fonts/`,
+//! sources and data under `tex/`.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -80,6 +85,8 @@ struct Options {
     directory: Option<PathBuf>,
     /// Where the fonts are looked for first.
     font_dirs: Vec<PathBuf>,
+    /// Where `\input` and `\openin` look first.
+    input_dirs: Vec<PathBuf>,
     /// A dumped format to load before the document, if `--format` said.
     format: Option<PathBuf>,
     /// What to write: the scene as SVG, or the page list as DVI.
@@ -95,6 +102,7 @@ impl Options {
             jobname: None,
             directory: None,
             font_dirs: Vec::new(),
+            input_dirs: Vec::new(),
             format: None,
             target: Target::Svg,
         };
@@ -114,6 +122,11 @@ impl Options {
                     options
                         .font_dirs
                         .push(PathBuf::from(take(args, &mut at, "--font-dir")?));
+                }
+                "--input-dir" => {
+                    options
+                        .input_dirs
+                        .push(PathBuf::from(take(args, &mut at, "--input-dir")?));
                 }
                 "--format" => {
                     options.format = Some(PathBuf::from(take(args, &mut at, "--format")?));
@@ -162,16 +175,27 @@ fn compile(options: &Options) -> u8 {
         }
     };
 
+    // The document's own directory comes before the search paths, so a
+    // `\input` next to the document wins over one in a shared tree.
+    let mut tail = Vec::new();
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            tail.push(parent.to_path_buf());
+        }
+    }
+    tail.push(PathBuf::from("."));
+
     let mut dirs = options.font_dirs.clone();
     if let Some(environment) = std::env::var_os("PRELUM_FONTS") {
         dirs.extend(std::env::split_paths(&environment));
     }
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            dirs.push(parent.to_path_buf());
-        }
+    dirs.extend(tail.iter().cloned());
+
+    let mut inputs = options.input_dirs.clone();
+    if let Some(environment) = std::env::var_os("PRELUM_INPUTS") {
+        inputs.extend(std::env::split_paths(&environment));
     }
-    dirs.push(PathBuf::from("."));
+    inputs.extend(tail);
 
     let mut interpreter = match &options.format {
         Some(format) => match load_format(format) {
@@ -181,7 +205,8 @@ fn compile(options: &Options) -> u8 {
         None => Interpreter::plain(CatcodeTable::plain()),
     };
     interpreter.set_font_source(Box::new(Files { dirs: dirs.clone() }));
-    interpreter.set_file_source(Box::new(Files { dirs: dirs.clone() }));
+    interpreter.set_file_source(Box::new(Files { dirs: inputs }));
+    interpreter.set_jobname(&job_name(options, &path));
     // `\openout` writes where the output goes, so a document that writes its
     // own `.aux` does not scatter files next to the sources.
     let out_dir = options
@@ -390,20 +415,25 @@ fn source_path(input: &Path) -> PathBuf {
     }
 }
 
+/// The name of the run: `--jobname`, or the input file's stem.  It names the
+/// output, the log, and what `\jobname` reports.
+fn job_name(options: &Options, input: &Path) -> String {
+    match &options.jobname {
+        Some(name) => name.clone(),
+        None => input
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "prelum".to_string()),
+    }
+}
+
 /// Where the output goes: `-o` as given, or the job name in the output
 /// directory with `extension`.
 fn output_path(options: &Options, input: &Path, extension: &str) -> PathBuf {
     if let Some(output) = &options.output {
         return output.clone();
     }
-    let jobname = match &options.jobname {
-        Some(name) => name.clone(),
-        None => input
-            .file_stem()
-            .map(|stem| stem.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "prelum".to_string()),
-    };
-    let name = format!("{jobname}.{extension}");
+    let name = format!("{}.{extension}", job_name(options, input));
     match &options.directory {
         Some(directory) => directory.join(name),
         None => PathBuf::from(name),
@@ -520,6 +550,7 @@ fn usage() {
          \x20   --jobname NAME          the name of the output and the log\n\
          \x20   --output-directory DIR  where they go\n\
          \x20   --font-dir DIR          where NAME.tfm and NAME.pfb live\n\
+         \x20   --input-dir DIR         where \\input and \\openin look first\n\
          \x20   --format FILE           load a dumped format first\n\
          \x20   -h, --help              this message\n\
          \n\
