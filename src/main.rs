@@ -316,20 +316,15 @@ impl prelum_dvi::FontTable for DviFonts<'_> {
 /// \shipout to a DVI file: the page list, not the scene.
 fn write_dvi(options: &Options, input: &Path, interpreter: &Interpreter, stop: Stop) -> u8 {
     let eqtb = interpreter.expander().eqtb();
-    let pages: Vec<prelum_box::VList> = interpreter
-        .pages()
-        .iter()
-        .filter_map(|node| match node {
-            prelum_box::Node::VList(b) => Some(b.clone()),
-            _ => None,
-        })
-        .collect();
+    // Every shipped page, hbox or vbox: `ship_out` takes either
+    // (tex.web:12738), so filtering to vboxes would drop `\shipout\hbox{x}`.
+    let pages = interpreter.pages();
     // The counters each page recorded at shipout, not the ones left at the end
     // of the run (tex.web:12650).
     let counts = interpreter.page_counts();
     let comment = format!("prelum {}", env!("CARGO_PKG_VERSION"));
     let fonts = DviFonts { eqtb };
-    let bytes = prelum_dvi::write(&pages, &fonts, comment.as_bytes(), counts);
+    let bytes = prelum_dvi::write(pages, &fonts, comment.as_bytes(), counts);
 
     let output = output_path(options, input, "dvi");
     if let Some(parent) = output.parent() {

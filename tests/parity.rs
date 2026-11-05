@@ -41,25 +41,34 @@ const SETUP: &str = concat!(
 );
 
 /// One document per mechanism the writer has: a paragraph, rules and a
-/// raised box, centered leaders, and kerns that go backwards.
+/// raised box, centered leaders, kerns that go backwards, and an hbox page.
+/// Each entry carries its own terminator, because the hbox page has nothing
+/// in the page builder to fire with `\penalty-10000`.
 const DOCUMENTS: &[(&str, &str)] = &[
-    ("paragraph", r"\a office\par"),
+    ("paragraph", r"\a office\par\penalty-10000\end"),
     (
         "rules",
         concat!(
             r"\hrule width 30pt height 2pt depth 1pt \vskip 3pt ",
             r"\hbox to 40pt{\a a\hfil b} \vskip 2pt ",
-            r"\hbox{\a\raise 2pt\hbox{c}} ",
+            r"\hbox{\a\raise 2pt\hbox{c}} \penalty-10000\end",
         ),
     ),
-    ("leaders", r"\hbox to 30pt{\a a\cleaders\hbox{\a.}\hfil b}"),
-    ("kerns", r"\hbox{\a a\kern -2pt b\kern 3pt c}"),
+    (
+        "leaders",
+        r"\hbox to 30pt{\a a\cleaders\hbox{\a.}\hfil b}\penalty-10000\end",
+    ),
+    (
+        "kerns",
+        r"\hbox{\a a\kern -2pt b\kern 3pt c}\penalty-10000\end",
+    ),
+    ("hbox-page", r"\a\shipout\hbox{x}\end"),
 ];
 
 /// The same document for `pdftex`, with the three things plain does that the
 /// port does not turned off: PDF output, the page number, and `\pagebody`.
 fn reference_document(body: &str) -> String {
-    format!("\\pdfoutput=0\\count0=0\\output={{\\shipout\\box255}}\n{SETUP}{body}\\penalty-10000\\end\n")
+    format!("\\pdfoutput=0\\count0=0\\output={{\\shipout\\box255}}\n{SETUP}{body}\n")
 }
 
 /// The commands of the first page, `bop` through `eop`, without byte offsets.
@@ -97,8 +106,7 @@ fn the_port_writes_the_same_page_as_pdftex() {
 
         let dir = scratch(name);
         let tex = dir.join(format!("{name}.tex"));
-        std::fs::write(&tex, format!("{SETUP}{body}\\penalty-10000\\end\n"))
-            .expect("the document is written");
+        std::fs::write(&tex, format!("{SETUP}{body}\n")).expect("the document is written");
         let run = Command::new(env!("CARGO_BIN_EXE_prelum"))
             .args([
                 tex.to_str().expect("a path"),
