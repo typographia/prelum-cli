@@ -41,7 +41,9 @@ const SETUP: &str = concat!(
 );
 
 /// One document per mechanism the writer has: a paragraph, rules and a
-/// raised box, centered leaders, kerns that go backwards, and an hbox page.
+/// raised box, centered leaders, kerns that go backwards, an hbox page, and
+/// the nodes that draw nothing but must still be walked (whatsits, marks,
+/// inserts, discretionaries) plus a vertical rule leader.
 /// Each entry carries its own terminator, because the hbox page has nothing
 /// in the page builder to fire with `\penalty-10000`.
 const DOCUMENTS: &[(&str, &str)] = &[
@@ -63,6 +65,31 @@ const DOCUMENTS: &[(&str, &str)] = &[
         r"\hbox{\a a\kern -2pt b\kern 3pt c}\penalty-10000\end",
     ),
     ("hbox-page", r"\a\shipout\hbox{x}\end"),
+    ("special", r"\hbox{\a a\special{hello}b}\penalty-10000\end"),
+    (
+        "vadjust",
+        r"\a a\vadjust{\hbox{\a z}}b\par\penalty-10000\end",
+    ),
+    ("marks", r"\a a\mark{note}b\par\penalty-10000\end"),
+    (
+        "pages",
+        r"\hbox{\a a}\penalty-10000\hbox{\a b}\penalty-10000\end",
+    ),
+    (
+        "vleaders",
+        concat!(
+            r"\vbox to 20pt{\vskip 2pt\leaders\hrule height 2pt\vfil ",
+            r"\hbox{\a x}}\penalty-10000\end",
+        ),
+    ),
+    (
+        "discretionary",
+        r"\hbox{\a a\discretionary{-}{}{}b}\penalty-10000\end",
+    ),
+    (
+        "kern-vlist",
+        r"\vbox{\hbox{\a a}\kern 3pt\hbox{\a b}}\penalty-10000\end",
+    ),
 ];
 
 /// The same document for `pdftex`, with the three things plain does that the
@@ -71,25 +98,31 @@ fn reference_document(body: &str) -> String {
     format!("\\pdfoutput=0\\count0=0\\output={{\\shipout\\box255}}\n{SETUP}{body}\n")
 }
 
-/// The commands of the first page, `bop` through `eop`, without byte offsets.
+/// Every page's commands, `bop` through `eop`, without byte offsets.
 ///
 /// The offsets differ by construction -- the preamble comment is a different
 /// length -- so the comparison is over what each command does, not where it
 /// sits in the file.
-fn page(dvi: &[u8]) -> Vec<(u8, Option<i32>)> {
+fn pages(dvi: &[u8]) -> Vec<Vec<(u8, Option<i32>)>> {
     let ops = ops(dvi);
-    let start = ops
-        .iter()
-        .position(|op| op.name() == "bop")
-        .expect("the file has a page");
-    let end = ops
-        .iter()
-        .position(|op| op.name() == "eop")
-        .expect("the page ends");
-    ops[start..=end]
-        .iter()
-        .map(|op| (op.code, op.value))
-        .collect()
+    let mut out = Vec::new();
+    let mut at = 0;
+    while let Some(start) = ops[at..].iter().position(|op| op.name() == "bop") {
+        let start = at + start;
+        let end = start
+            + ops[start..]
+                .iter()
+                .position(|op| op.name() == "eop")
+                .expect("the page ends");
+        out.push(
+            ops[start..=end]
+                .iter()
+                .map(|op| (op.code, op.value))
+                .collect(),
+        );
+        at = end + 1;
+    }
+    out
 }
 
 #[test]
@@ -127,21 +160,31 @@ fn the_port_writes_the_same_page_as_pdftex() {
         );
         let port = std::fs::read(dir.join(format!("{name}.dvi"))).expect("the DVI is there");
 
-        let port = page(&port);
-        let reference = page(&reference);
+        let port = pages(&port);
+        let reference = pages(&reference);
         assert_eq!(
             port.len(),
             reference.len(),
-            "{name}: the port wrote {} commands and pdftex {}\nport: {port:?}\nreference: {reference:?}",
+            "{name}: the port wrote {} pages and pdftex {}",
             port.len(),
             reference.len()
         );
-        for (at, (got, want)) in port.iter().zip(&reference).enumerate() {
+        for (number, (port, reference)) in port.iter().zip(&reference).enumerate() {
             assert_eq!(
-                got, want,
-                "{name}: command {at} differs: the port wrote {got:?}, pdftex {want:?}\n\
-                 port: {port:?}\nreference: {reference:?}"
+                port.len(),
+                reference.len(),
+                "{name}: page {number}: the port wrote {} commands and pdftex {}\n\
+                 port: {port:?}\nreference: {reference:?}",
+                port.len(),
+                reference.len()
             );
+            for (at, (got, want)) in port.iter().zip(reference).enumerate() {
+                assert_eq!(
+                    got, want,
+                    "{name}: page {number}, command {at} differs: the port wrote {got:?}, \
+                     pdftex {want:?}\nport: {port:?}\nreference: {reference:?}"
+                );
+            }
         }
     }
 }
