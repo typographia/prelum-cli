@@ -22,5 +22,8 @@ prelum-scene = { path = "../prelum-scene" }
 prelum-svg = { path = "../prelum-svg" }
 prelum-type1 = { path = "../prelum-type1" }
 
+[dev-dependencies]
+refgate = { path = "../../tools/refgate" }
+
 [lints]
 workspace = true

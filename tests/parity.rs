@@ -1,0 +1,139 @@
+//! Parity: the port and `pdftex` on one document, command for command.
+//!
+//! `spec/ref/` says what `pdftex` does, and the tests in `crates/` say what
+//! the port does.  This is the only test where the two meet: it runs both on
+//! the same document and compares the page's instruction stream.  Without it
+//! the reference models would be checked facts that nothing is measured
+//! against.
+//!
+//! The document is the one the CLI test uses -- no format, every parameter
+//! the paragraph breaker reads set explicitly -- because the port starts at
+//! iniTeX and `pdftex` preloads plain.  What is compared is the page body:
+//! the preamble carries a different comment and the `bop` carries the
+//! location of the previous page, neither of which is the page.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use refgate::{ops, pdftex};
+
+/// cmr10.tfm and cmr10.pfb, from the reference tree.
+fn fonts() -> Option<PathBuf> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../refs/engines/texlive-source/texk/dvipdfm-x/tests");
+    path.exists().then_some(path)
+}
+
+/// A directory of its own, emptied first.
+fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("prelum-parity-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("a scratch directory");
+    dir
+}
+
+/// Everything the paragraph breaker and the writer read, set explicitly: the
+/// port starts at iniTeX and `pdftex` preloads plain, so the document has to
+/// be the only source of both.
+const SETUP: &str = concat!(
+    r"\hsize=100pt \parindent=0pt \vsize=200pt \topskip=10pt \maxdepth=5pt ",
+    r"\baselineskip=0pt \lineskip=0pt \lineskiplimit=0pt \font\a=cmr10 ",
+);
+
+/// One document per mechanism the writer has: a paragraph, rules and a
+/// raised box, centered leaders, and kerns that go backwards.
+const DOCUMENTS: &[(&str, &str)] = &[
+    ("paragraph", r"\a office\par"),
+    (
+        "rules",
+        concat!(
+            r"\hrule width 30pt height 2pt depth 1pt \vskip 3pt ",
+            r"\hbox to 40pt{\a a\hfil b} \vskip 2pt ",
+            r"\hbox{\a\raise 2pt\hbox{c}} ",
+        ),
+    ),
+    ("leaders", r"\hbox to 30pt{\a a\cleaders\hbox{\a.}\hfil b}"),
+    ("kerns", r"\hbox{\a a\kern -2pt b\kern 3pt c}"),
+];
+
+/// The same document for `pdftex`, with the three things plain does that the
+/// port does not turned off: PDF output, the page number, and `\pagebody`.
+fn reference_document(body: &str) -> String {
+    format!("\\pdfoutput=0\\count0=0\\output={{\\shipout\\box255}}\n{SETUP}{body}\\penalty-10000\\end\n")
+}
+
+/// The commands of the first page, `bop` through `eop`, without byte offsets.
+///
+/// The offsets differ by construction -- the preamble comment is a different
+/// length -- so the comparison is over what each command does, not where it
+/// sits in the file.
+fn page(dvi: &[u8]) -> Vec<(u8, Option<i32>)> {
+    let ops = ops(dvi);
+    let start = ops
+        .iter()
+        .position(|op| op.name() == "bop")
+        .expect("the file has a page");
+    let end = ops
+        .iter()
+        .position(|op| op.name() == "eop")
+        .expect("the page ends");
+    ops[start..=end]
+        .iter()
+        .map(|op| (op.code, op.value))
+        .collect()
+}
+
+#[test]
+fn the_port_writes_the_same_page_as_pdftex() {
+    let Some(fonts) = fonts() else {
+        return;
+    };
+
+    for (name, body) in DOCUMENTS {
+        let Some(reference) = pdftex(&reference_document(body)).or_skip("pdftex") else {
+            return;
+        };
+        let reference = reference.dvi.expect("pdftex wrote a DVI");
+
+        let dir = scratch(name);
+        let tex = dir.join(format!("{name}.tex"));
+        std::fs::write(&tex, format!("{SETUP}{body}\\penalty-10000\\end\n"))
+            .expect("the document is written");
+        let run = Command::new(env!("CARGO_BIN_EXE_prelum"))
+            .args([
+                tex.to_str().expect("a path"),
+                "-T",
+                "dvi",
+                "--font-dir",
+                fonts.to_str().expect("a path"),
+                "--output-directory",
+                dir.to_str().expect("a path"),
+            ])
+            .output()
+            .expect("the binary runs");
+        assert_eq!(
+            run.status.code(),
+            Some(0),
+            "{name}: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let port = std::fs::read(dir.join(format!("{name}.dvi"))).expect("the DVI is there");
+
+        let port = page(&port);
+        let reference = page(&reference);
+        assert_eq!(
+            port.len(),
+            reference.len(),
+            "{name}: the port wrote {} commands and pdftex {}\nport: {port:?}\nreference: {reference:?}",
+            port.len(),
+            reference.len()
+        );
+        for (at, (got, want)) in port.iter().zip(&reference).enumerate() {
+            assert_eq!(
+                got, want,
+                "{name}: command {at} differs: the port wrote {got:?}, pdftex {want:?}\n\
+                 port: {port:?}\nreference: {reference:?}"
+            );
+        }
+    }
+}
