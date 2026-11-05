@@ -249,6 +249,41 @@ const DOCUMENTS: &[(&str, &str)] = &[
             "\\end{document}\n",
         ),
     ),
+    (
+        // The pieces a figure is made of: a node with a frame, an arrow, a
+        // thick coloured rule, a filled circle and a shifted scope.  Between
+        // them they exercise \\pgfsetlinewidth, the arrow tips' marks, the
+        // colour whatsits and the coordinate arithmetic of `shift`.
+        "tikz-shapes",
+        concat!(
+            "\\documentclass{article}\n\\usepackage{tikz}\n\\begin{document}\n",
+            "\\begin{tikzpicture}\n",
+            "\\node[draw] at (0,0) {A};\n",
+            "\\draw[->] (0,0) -- (2,0);\n",
+            "\\draw[thick,blue] (0,1) rectangle (1,2);\n",
+            "\\fill[red] (3,0) circle (2pt);\n",
+            "\\begin{scope}[shift={(0,-2)}]\n\\draw (0,0) -- (1,1);\n\\end{scope}\n",
+            "\\end{tikzpicture}\n",
+            "\\end{document}\n",
+        ),
+    ),
+    (
+        // The path language: `\\foreach` (pgffor), a Bézier curve, a rotated
+        // scope and an arc.  The rotation and the arc go through pgfmath's
+        // sine and cosine, so this is the gate on the arithmetic as much as
+        // on the path operators.
+        "tikz-curves",
+        concat!(
+            "\\documentclass{article}\n\\usepackage{tikz}\n\\begin{document}\n",
+            "\\begin{tikzpicture}\n",
+            "\\foreach \\x in {0,1,2} \\draw (\\x,0) -- (\\x,1);\n",
+            "\\draw (0,0) .. controls (1,1) and (2,-1) .. (3,0);\n",
+            "\\begin{scope}[rotate=30]\n\\draw (0,0) rectangle (1,1);\n\\end{scope}\n",
+            "\\draw (0,0) arc (0:90:1);\n",
+            "\\end{tikzpicture}\n",
+            "\\end{document}\n",
+        ),
+    ),
 ];
 
 /// Run the port on one document and return the DVI's path.
