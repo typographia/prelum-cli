@@ -216,7 +216,7 @@ fn an_unknown_target_is_a_usage_error() {
 }
 
 #[test]
-fn an_unimplemented_control_sequence_is_a_typesetting_error() {
+fn an_unknown_control_sequence_is_a_typesetting_error() {
     let Some(fonts) = fonts() else { return };
     let dir = scratch("unsupported");
     let tex = dir.join("hello.tex");
@@ -224,7 +224,9 @@ fn an_unimplemented_control_sequence_is_a_typesetting_error() {
         &tex,
         concat!(
             r"\hsize=100pt \vsize=200pt \font\a=cmr10 \a hi\par",
-            "\\vcenter",
+            // A name the engine has no meaning for: the run stops where it
+            // stands, which is what an unimplemented command does too.
+            "\\frobnicate",
         ),
     )
     .expect("the document is written");
