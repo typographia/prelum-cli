@@ -316,6 +316,20 @@ const DOCUMENTS: &[(&str, &str)] = &[
         ),
     ),
     (
+        // The space factor: LaTeX's \nonfrenchspacing widens the space after
+        // `.` `!` `?` and `:`, a capital is 999 so `U.S.A.` does not, and
+        // \frenchspacing puts every space back at 1000.
+        "spacing",
+        concat!(
+            "\\documentclass{article}\n",
+            "\\begin{document}\n",
+            "A sentence. Another one! Does it work? Yes: it does; really, yes.\n",
+            "U.S.A. is here, and so is e.g. this.\n",
+            "{\\frenchspacing A sentence. Another one!} Back to normal. Here.\n",
+            "\\end{document}\n",
+        ),
+    ),
+    (
         // Text accents through `\accent`: LaTeX's `\'`, `\"`, `\c` and the
         // rest build a kern pair around the accent character and lift it to
         // the font's x-height.
