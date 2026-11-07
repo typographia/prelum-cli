@@ -224,8 +224,8 @@ fn an_unknown_control_sequence_is_a_typesetting_error() {
         &tex,
         concat!(
             r"\hsize=100pt \vsize=200pt \font\a=cmr10 \a hi\par",
-            // A name the engine has no meaning for: the run stops where it
-            // stands, which is what an unimplemented command does too.
+            // A name the engine has no meaning for: TeX reports it and goes
+            // on, and the host still treats the run as failed.
             "\\frobnicate",
         ),
     )
@@ -240,7 +240,7 @@ fn an_unknown_control_sequence_is_a_typesetting_error() {
     ]);
     assert_eq!(out.status.code(), Some(1));
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("is not implemented yet"),
+        String::from_utf8_lossy(&out.stderr).contains("Undefined control sequence"),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
