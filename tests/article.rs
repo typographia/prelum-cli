@@ -250,6 +250,17 @@ const DOCUMENTS: &[(&str, &str)] = &[
         ),
     ),
     (
+        // `eqnarray`: a display built on `\halign`, with the row separator
+        // and the counter assignments the environment puts around it.
+        "eqnarray",
+        concat!(
+            "\\documentclass{article}\n\\begin{document}\n",
+            "\\begin{eqnarray} a &=& b+c \\\\ c &=& d \\end{eqnarray}\n",
+            "\\begin{eqnarray*} x &=& y \\end{eqnarray*}\n",
+            "\\end{document}\n",
+        ),
+    ),
+    (
         // The colour package through dvips.def: every colour is a pair of
         // `color push`/`color pop` whatsits, so this is the gate on \\special
         // landing where its node sits.
