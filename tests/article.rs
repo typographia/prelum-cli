@@ -238,6 +238,18 @@ const DOCUMENTS: &[(&str, &str)] = &[
         ),
     ),
     (
+        // The `equation` and `displaymath` environments: numbered and
+        // unnumbered displays, built by the kernel's list machinery around
+        // the same `$$` this file already gates.
+        "equation",
+        concat!(
+            "\\documentclass{article}\n\\begin{document}\n",
+            "\\begin{equation} E = mc^2 \\end{equation}\n",
+            "\\begin{displaymath} x^2 + y^2 = z^2 \\end{displaymath}\n",
+            "\\end{document}\n",
+        ),
+    ),
+    (
         // The colour package through dvips.def: every colour is a pair of
         // `color push`/`color pop` whatsits, so this is the gate on \\special
         // landing where its node sits.
