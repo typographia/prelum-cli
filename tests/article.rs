@@ -30,6 +30,9 @@ const INPUTS: &[&str] = &[
     "tex/latex/graphics-cfg",
     "tex/latex/graphics-def",
     "tex/latex/xcolor",
+    // amsmath's align, which builds its preamble through \span.
+    "tex/latex/amsmath",
+    "tex/latex/amsfonts",
     // The pgf system, which TikZ is built on.
     "tex/generic/pgf/utilities",
     "tex/generic/pgf/math",
@@ -57,6 +60,9 @@ const FONTS: &[&str] = &[
     "fonts/tfm/public/latex-fonts",
     // The T1 fonts LaTeX probes for at \begin{document}.
     "fonts/tfm/jknappen/ec",
+    // amsmath's cmex7 and the AMS symbol fonts.
+    "fonts/tfm/public/amsfonts/cmextra",
+    "fonts/tfm/public/amsfonts/symbols",
 ];
 
 /// Where the TeX Live tree is, if it is anywhere.
@@ -257,6 +263,19 @@ const DOCUMENTS: &[(&str, &str)] = &[
             "\\documentclass{article}\n\\begin{document}\n",
             "\\begin{eqnarray} a &=& b+c \\\\ c &=& d \\end{eqnarray}\n",
             "\\begin{eqnarray*} x &=& y \\end{eqnarray*}\n",
+            "\\end{document}\n",
+        ),
+    ),
+    (
+        // amsmath's `align`: the package builds the alignment preamble from
+        // a macro inserted with `\span`, so the preamble scanner has to
+        // expand through it.
+        "amsmath",
+        concat!(
+            "\\documentclass{article}\n",
+            "\\usepackage{amsmath}\n",
+            "\\begin{document}\n",
+            "\\begin{align} a &= b+c \\\\ d &= e \\end{align}\n",
             "\\end{document}\n",
         ),
     ),
