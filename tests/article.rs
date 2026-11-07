@@ -304,6 +304,18 @@ const DOCUMENTS: &[(&str, &str)] = &[
         ),
     ),
     (
+        // e-TeX's `\middle`: one more delimiter inside a `\left`/`\right`
+        // pair, sized with the pair.
+        "middle",
+        concat!(
+            "\\documentclass{article}\n",
+            "\\begin{document}\n",
+            "$\\left( a \\middle| b \\right)$\n",
+            "$\\left\\{ x \\middle| y \\middle/ z \\right\\}$\n",
+            "\\end{document}\n",
+        ),
+    ),
+    (
         // Text accents through `\accent`: LaTeX's `\'`, `\"`, `\c` and the
         // rest build a kern pair around the accent character and lift it to
         // the font's x-height.
