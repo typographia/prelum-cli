@@ -227,6 +227,17 @@ const DOCUMENTS: &[(&str, &str)] = &[
         ),
     ),
     (
+        // A formula: the paragraph is interrupted, the mlist is set with the
+        // math fonts, and the text resumes after it.
+        "math",
+        concat!(
+            "\\documentclass{article}\n\\begin{document}\n",
+            "Inline $a+b$ and $\\frac{a}{b}$ and $\\sqrt{x}$.\n",
+            "$$\\int_0^1 x^2\\,dx = \\frac{1}{3}$$\n",
+            "\\end{document}\n",
+        ),
+    ),
+    (
         // The colour package through dvips.def: every colour is a pair of
         // `color push`/`color pop` whatsits, so this is the gate on \\special
         // landing where its node sits.
