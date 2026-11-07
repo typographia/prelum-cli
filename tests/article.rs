@@ -282,6 +282,24 @@ const DOCUMENTS: &[(&str, &str)] = &[
         ),
     ),
     (
+        // LaTeX's `array`: the kernel's \@mkpream builds the templates,
+        // \\ with an optional height runs a strut through \@xargarraycr,
+        // and the cells are formulas, so a rule in one has to join the mlist.
+        "array",
+        concat!(
+            "\\documentclass{article}\n",
+            "\\usepackage{amsmath}\n",
+            "\\begin{document}\n",
+            "$\\begin{array}{cc} a & b \\\\ c & d \\end{array}$\n",
+            "$\\begin{array}{cc} a & b \\\\[1ex] c & d \\end{array}$\n",
+            "$\\begin{array}{c@{}c} a & b \\\\ c & d \\end{array}$\n",
+            "$\\begin{array}{cc} \\multicolumn{2}{c}{ab} \\\\ c & d \\end{array}$\n",
+            "$\\left\\{ \\begin{array}{cc} a & b \\\\ c & d \\end{array} \\right.$\n",
+            "\\begin{equation}\\begin{array}{p{1cm}c} a & b \\\\ c & d \\end{array}\\end{equation}\n",
+            "\\end{document}\n",
+        ),
+    ),
+    (
         // The colour package through dvips.def: every colour is a pair of
         // `color push`/`color pop` whatsits, so this is the gate on \\special
         // landing where its node sits.
