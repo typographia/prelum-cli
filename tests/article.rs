@@ -304,6 +304,18 @@ const DOCUMENTS: &[(&str, &str)] = &[
         ),
     ),
     (
+        // Text accents through `\accent`: LaTeX's `\'`, `\"`, `\c` and the
+        // rest build a kern pair around the accent character and lift it to
+        // the font's x-height.
+        "accents",
+        concat!(
+            "\\documentclass{article}\n",
+            "\\begin{document}\n",
+            "Accents, \\'e \\\"o \\c{c} \\v{s} \\v{c} \\'{\\i} \\^A \\~N \\`a \\=a \\.a \\u{a} \\H{o}, done.\n",
+            "\\end{document}\n",
+        ),
+    ),
+    (
         // The colour package through dvips.def: every colour is a pair of
         // `color push`/`color pop` whatsits, so this is the gate on \\special
         // landing where its node sits.
