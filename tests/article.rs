@@ -276,6 +276,8 @@ const DOCUMENTS: &[(&str, &str)] = &[
             "\\usepackage{amsmath}\n",
             "\\begin{document}\n",
             "\\begin{align} a &= b+c \\\\ d &= e \\end{align}\n",
+            "\\begin{gather} x = 1 \\\\ y = 2 \\end{gather}\n",
+            "\\begin{equation}\\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix}\\end{equation}\n",
             "\\end{document}\n",
         ),
     ),
