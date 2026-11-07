@@ -285,6 +285,8 @@ const DOCUMENTS: &[(&str, &str)] = &[
         // LaTeX's `array`: the kernel's \@mkpream builds the templates,
         // \\ with an optional height runs a strut through \@xargarraycr,
         // and the cells are formulas, so a rule in one has to join the mlist.
+        // \hline's | rules need every cell to take the row's height and
+        // depth; an array inside `align` needs its braced group kept.
         "array",
         concat!(
             "\\documentclass{article}\n",
@@ -292,10 +294,12 @@ const DOCUMENTS: &[(&str, &str)] = &[
             "\\begin{document}\n",
             "$\\begin{array}{cc} a & b \\\\ c & d \\end{array}$\n",
             "$\\begin{array}{cc} a & b \\\\[1ex] c & d \\end{array}$\n",
+            "$\\begin{array}{|c|c|} a & b \\\\ \\hline c & d \\end{array}$\n",
             "$\\begin{array}{c@{}c} a & b \\\\ c & d \\end{array}$\n",
             "$\\begin{array}{cc} \\multicolumn{2}{c}{ab} \\\\ c & d \\end{array}$\n",
             "$\\left\\{ \\begin{array}{cc} a & b \\\\ c & d \\end{array} \\right.$\n",
             "\\begin{equation}\\begin{array}{p{1cm}c} a & b \\\\ c & d \\end{array}\\end{equation}\n",
+            "\\begin{align} \\begin{array}{cc} a & b \\\\ c & d \\end{array} &= e \\end{align}\n",
             "\\end{document}\n",
         ),
     ),
