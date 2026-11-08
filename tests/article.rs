@@ -467,6 +467,22 @@ const DOCUMENTS: &[(&str, &str)] = &[
             "\\end{document}\n",
         ),
     ),
+    (
+        // `\vsplit`: the split-off part takes the page's top skip and the
+        // material up to the target height, the rest stays in the register.
+        // This is the gate on the vertical list arithmetic -- glue between
+        // boxes counts toward the height, and the split leaves the glue of
+        // the break behind.
+        "vsplit",
+        concat!(
+            "\\documentclass{article}\n\\begin{document}\n",
+            "\\setbox0=\\vbox{\\hbox{A}\\vskip2pt\\hbox{B}\\vskip2pt",
+            "\\hbox{C}\\vskip2pt\\hbox{D}}\n",
+            "\\setbox2=\\vsplit0 to 14pt\n",
+            "\\box2\n\\box0\n",
+            "\\end{document}\n",
+        ),
+    ),
 ];
 
 /// Run the port on one document and return the DVI's path.
