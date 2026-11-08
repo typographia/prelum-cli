@@ -447,6 +447,26 @@ const DOCUMENTS: &[(&str, &str)] = &[
             "\\end{document}\n",
         ),
     ),
+    (
+        // A justified paragraph, which is what puts the glue set ratio under
+        // the gate: the spaces have to be stretched to the line's width, and
+        // the ratio's rounding decides where each space lands.  Hyphenation
+        // is turned off so both engines must break at the same words --
+        // pdftex's format carries patterns and this one does not.
+        "justify",
+        concat!(
+            "\\documentclass{article}\n\\begin{document}\n",
+            "\\hyphenchar\\font=-1\n",
+            "Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do\n",
+            "eiusmod tempor incididunt ut labore et dolore magna aliqua. Ut enim\n",
+            "ad minim veniam, quis nostrud exercitation ullamco laboris nisi ut\n",
+            "aliquip ex ea commodo consequat. Duis aute irure dolor in\n",
+            "reprehenderit in voluptate velit esse cillum dolore eu fugiat nulla\n",
+            "pariatur. Excepteur sint occaecat cupidatat non proident, sunt in\n",
+            "culpa qui officia deserunt mollit anim id est laborum.\n",
+            "\\end{document}\n",
+        ),
+    ),
 ];
 
 /// Run the port on one document and return the DVI's path.
