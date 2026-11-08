@@ -598,3 +598,71 @@ fn a_latex_document_sets_the_same_page_as_pdflatex() {
         }
     }
 }
+
+/// A document that reads what it wrote: `\tableofcontents`, `\label` and
+/// `\ref` need the `.aux` of an earlier run, so both engines run twice and
+/// the second run is the one compared -- that is the run a reader sees.
+#[test]
+fn a_two_pass_document_sets_the_same_page_as_pdflatex() {
+    let Some(root) = texlive() else {
+        return;
+    };
+    if Command::new("pdflatex").arg("--version").output().is_err() {
+        return;
+    }
+
+    let name = "two-pass";
+    let body = concat!(
+        "\\documentclass{article}\n\\begin{document}\n",
+        "\\tableofcontents\n",
+        "\\section{One}\\label{sec:one}\nSome text.\n",
+        "\\subsection{Two}\n",
+        "See section~\\ref{sec:one}.\n",
+        "\\end{document}\n",
+    );
+    let format = format(&root);
+    let dir = scratch(name);
+    // The first run writes the .aux and .toc the second one reads.
+    let _ = port_dvi(name, body, &root, &dir, &format);
+    let dvi = port_dvi(name, body, &root, &dir, &format);
+
+    for run in 0..2 {
+        let reference = Command::new("pdflatex")
+            .current_dir(&dir)
+            .args([
+                "-interaction=batchmode",
+                "-output-format=dvi",
+                "-jobname=reference",
+                &format!("{name}.tex"),
+            ])
+            .output()
+            .expect("pdflatex runs");
+        assert!(
+            reference.status.success(),
+            "{name}: pdflatex failed on run {run}: {}",
+            String::from_utf8_lossy(&reference.stdout)
+        );
+    }
+
+    let port = commands(&dvi);
+    let reference = commands(&dir.join("reference.dvi"));
+    assert!(
+        port.len() > 20,
+        "{name}: the port wrote {} commands; the contents page is missing",
+        port.len()
+    );
+    assert_eq!(
+        port.len(),
+        reference.len(),
+        "{name}: the port wrote {} commands and pdflatex {}\n\
+         port: {port:#?}\nreference: {reference:#?}",
+        port.len(),
+        reference.len()
+    );
+    for (at, (got, want)) in port.iter().zip(&reference).enumerate() {
+        assert_eq!(
+            got, want,
+            "{name}: command {at} differs\nport: {port:#?}\nreference: {reference:#?}"
+        );
+    }
+}
