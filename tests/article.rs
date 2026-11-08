@@ -342,6 +342,36 @@ const DOCUMENTS: &[(&str, &str)] = &[
         ),
     ),
     (
+        // Tables: `tabular` is `\halign` with LaTeX's preamble, so this
+        // checks the alignment row builder against the kernel rather than
+        // amsmath.  It covers `|` rules and `\hline`, `\cline`, a `p{}`
+        // column that wraps, `\multicolumn`, and a table nested in a cell.
+        "tables",
+        concat!(
+            "\\documentclass{article}\n",
+            "\\begin{document}\n",
+            "\\begin{tabular}{|l|c|r|}\n",
+            "\\hline\n",
+            "left & centre & right \\\\\n",
+            "\\hline\n",
+            "a & b & c \\\\\n",
+            "\\hline\n",
+            "\\end{tabular}\n",
+            "\\begin{tabular}{p{3cm}|c}\n",
+            "\\multicolumn{2}{c}{Heading} \\\\\n",
+            "\\hline\n",
+            "A paragraph in a p column that wraps onto several lines of text. & x \\\\\n",
+            "short & y \\\\\n",
+            "\\end{tabular}\n",
+            "\\begin{tabular}{c|cc}\n",
+            "a & b & c \\\\\n",
+            "\\cline{2-3}\n",
+            "d & \\begin{tabular}{cc} 1 & 2 \\\\ 3 & 4 \\end{tabular} & f \\\\\n",
+            "\\end{tabular}\n",
+            "\\end{document}\n",
+        ),
+    ),
+    (
         // Footnotes: \insert packs the note into \box\footins, the page
         // builder reserves its room, and the output routine puts the notes at
         // the bottom of the page.  A note inside a list is set at \hsize
