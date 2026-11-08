@@ -342,6 +342,24 @@ const DOCUMENTS: &[(&str, &str)] = &[
         ),
     ),
     (
+        // Footnotes: \insert packs the note into \box\footins, the page
+        // builder reserves its room, and the output routine puts the notes at
+        // the bottom of the page.  A note inside a list is set at \hsize
+        // rather than in the list's \parshape, and its mark is one box deep.
+        "footnotes",
+        concat!(
+            "\\documentclass{article}\n",
+            "\\begin{document}\n",
+            "A sentence\\footnote{First note.} and another\\footnote{Second note, with \\emph{emphasis}.}\n",
+            "\\begin{enumerate}\n",
+            "\\item An item\\footnote{A note in a list.}\n",
+            "\\item Another item\\footnote{Yet another.}\n",
+            "\\end{enumerate}\n",
+            "Text with a mark\\footnotemark[9] and its text.\\footnotetext[9]{Detached note.}\n",
+            "\\end{document}\n",
+        ),
+    ),
+    (
         // The colour package through dvips.def: every colour is a pair of
         // `color push`/`color pop` whatsits, so this is the gate on \\special
         // landing where its node sits.
