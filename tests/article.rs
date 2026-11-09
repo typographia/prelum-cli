@@ -295,6 +295,20 @@ const DOCUMENTS: &[(&str, &str)] = &[
         ),
     ),
     (
+        // Delimiters and scripts: `\\delimiter` as a formula's character
+        // takes its small variant (tex.web:21941), a superscript on a
+        // character with an italic correction takes the parameters'
+        // minimum (tex.web:14890), and a combined sub/superscript takes
+        // the superscript's minimum before the clearance (tex.web:14928).
+        "mathscripts",
+        concat!(
+            "\\documentclass{article}\n\\begin{document}\n",
+            "Delimiters $\\langle x\\rangle$ and $\\lfloor y\\rfloor$.\n",
+            "Scripts $C'$, $C^2$, $c_3^n$, $A^2$ and $\\sum_{i=1}^n i$.\n",
+            "\\end{document}\n",
+        ),
+    ),
+    (
         // LaTeX's `array`: the kernel's \@mkpream builds the templates,
         // \\ with an optional height runs a strut through \@xargarraycr,
         // and the cells are formulas, so a rule in one has to join the mlist.
