@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use prelum_box::Node;
-use prelum_expand::{FileSource, FontSource, Interpreter, Stop};
+use prelum_expand::{DiagnosticKind, FileSource, FontSource, Interpreter, Stop};
 use prelum_font_otf::Font as OpenType;
 use prelum_input::{BytesSource, Catcode, CatcodeTable, Lexer, Token};
 use prelum_scene::{Font, Scene};
@@ -33,6 +33,20 @@ const OK: u8 = 0;
 const TYPESET: u8 = 1;
 const USAGE: u8 = 2;
 const IO: u8 = 3;
+
+/// One complaint, in the shape TeX prints it.  `\show`-style diagnostics
+/// carry no name of their own; an undefined control sequence does, and TeX
+/// shows it in the context line that follows the complaint -- this puts it
+/// on the complaint line instead, which is what a reader of this output
+/// wants.
+fn print_diagnostic(kind: &DiagnosticKind) {
+    match kind {
+        DiagnosticKind::UndefinedControlSequence { name } => {
+            eprintln!("! Undefined control sequence: \\{name}");
+        }
+        other => eprintln!("! {other}"),
+    }
+}
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -314,7 +328,7 @@ fn compile(options: &Options) -> u8 {
 
     let mut failed = !interpreter.diagnostics().is_empty();
     for diagnostic in interpreter.diagnostics() {
-        eprintln!("! {}", diagnostic.kind);
+        print_diagnostic(&diagnostic.kind);
     }
     if let Stop::Unsupported(name) = stop {
         failed = true;
@@ -388,7 +402,7 @@ fn write_dvi(options: &Options, input: &Path, interpreter: &Interpreter, stop: S
 
     let mut failed = !interpreter.diagnostics().is_empty();
     for diagnostic in interpreter.diagnostics() {
-        eprintln!("! {}", diagnostic.kind);
+        print_diagnostic(&diagnostic.kind);
     }
     if let Stop::Unsupported(name) = stop {
         failed = true;
@@ -436,7 +450,7 @@ fn write_format(options: &Options, input: &Path, interpreter: &Interpreter) -> u
     }
     let _ = std::fs::write(output.with_extension("log"), interpreter.transcript());
     for diagnostic in interpreter.diagnostics() {
-        eprintln!("! {}", diagnostic.kind);
+        print_diagnostic(&diagnostic.kind);
     }
     if interpreter.diagnostics().is_empty() {
         OK
