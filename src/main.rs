@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use prelum_box::Node;
+use prelum_expand::eqtb::DimenPar;
 use prelum_expand::{DiagnosticKind, FileSource, FontSource, Interpreter, Stop};
 use prelum_font_otf::Font as OpenType;
 use prelum_input::{BytesSource, Catcode, CatcodeTable, Lexer, Token};
@@ -505,10 +506,19 @@ fn scene_of(interpreter: &Interpreter) -> Scene {
             }
         })
         .collect();
+    // The DVI page's origin is one inch in from the paper's corner, shifted
+    // by `\hoffset` and `\voffset`; the sheet's size comes from the
+    // document's `papersize` special or, failing that, from the page box.
+    let paper = prelum_scene::Paper {
+        width: eqtb.dimen_par(DimenPar::PdfPageWidth),
+        height: eqtb.dimen_par(DimenPar::PdfPageHeight),
+        x: 4_736_286i32.saturating_add(eqtb.dimen_par(DimenPar::HOffset)),
+        y: 4_736_286i32.saturating_add(eqtb.dimen_par(DimenPar::VOffset)),
+    };
     let mut scene = Scene::default();
     for page in interpreter.pages() {
         if let Node::VList(list) = page {
-            scene.push_page(list, &fonts);
+            scene.push_page_on(list, &fonts, paper);
         }
     }
     scene
