@@ -217,6 +217,19 @@ const DOCUMENTS: &[(&str, &str)] = &[
         ),
     ),
     (
+        // `\footnote`: an insertion.  The note's material goes into
+        // `\footins`, the page's goal shrinks by `\skip\footins`, and the
+        // output routine splits the box when it does not fit -- the gate on
+        // the insert arithmetic and on the page builder's held-over list.
+        "footnote",
+        concat!(
+            "\\documentclass{article}\n\\begin{document}\n",
+            "Some text\\footnote{A note in the margin.} and more.\n",
+            "Another line\\footnote{A second note.}\\par\n",
+            "\\end{document}\n",
+        ),
+    ),
+    (
         "verb",
         concat!(
             "\\documentclass{article}\n\\begin{document}\n",
