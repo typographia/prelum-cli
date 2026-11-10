@@ -11,6 +11,11 @@ rust-version.workspace = true
 name = "prelum"
 path = "src/main.rs"
 
+[features]
+# Passed through to the writer: path data spelled the way dvisvgm spells
+# it, so that a pixel comparison is not measuring the spelling.
+dvisvgm-paths = ["prelum-svg/dvisvgm-paths"]
+
 [dependencies]
 prelum-box = { path = "../prelum-box" }
 prelum-expand = { path = "../prelum-expand" }
