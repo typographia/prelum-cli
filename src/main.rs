@@ -254,7 +254,9 @@ fn compile(options: &Options) -> u8 {
         None => Interpreter::plain(CatcodeTable::plain()),
     };
     interpreter.set_font_source(Box::new(Files { dirs: dirs.clone() }));
-    interpreter.set_file_source(Box::new(Files { dirs: inputs }));
+    interpreter.set_file_source(Box::new(Files {
+        dirs: inputs.clone(),
+    }));
     interpreter.set_jobname(&job_name(options, &path));
     // `\openout` writes where the output goes, so a document that writes its
     // own `.aux` does not scatter files next to the sources.
@@ -279,7 +281,7 @@ fn compile(options: &Options) -> u8 {
         return write_dvi(options, &path, &interpreter, stop);
     }
 
-    let scene = scene_of(&interpreter);
+    let scene = scene_of(&interpreter, &inputs);
     let map = font_map(&options.map_files);
 
     let mut svg = String::new();
@@ -495,7 +497,21 @@ fn output_path(options: &Options, input: &Path, extension: &str) -> PathBuf {
 }
 
 /// The engine's font table as the scene wants it, and the pages as a scene.
-fn scene_of(interpreter: &Interpreter) -> Scene {
+/// The driver's PostScript prologue, in the order dvips reads it.
+///
+/// A `ps:` program is written against these definitions: `a` is `moveto`,
+/// `pgfe` is the rectangle helper, `@beginspecial` sets a picture up.  They
+/// come from the dvips tree, not from this repository, and a document that
+/// has no picture does not need them.
+const PROLOGUE: [&str; 4] = ["tex.pro", "texps.pro", "special.pro", "color.pro"];
+
+/// The text of `name` in the first input directory that has it.
+fn prologue_text(dirs: &[PathBuf], name: &str) -> Option<String> {
+    dirs.iter()
+        .find_map(|dir| std::fs::read_to_string(dir.join(name)).ok())
+}
+
+fn scene_of(interpreter: &Interpreter, inputs: &[PathBuf]) -> Scene {
     let eqtb = interpreter.expander().eqtb();
     let fonts: Vec<Font> = (0..eqtb.font_count())
         .map(|index| {
@@ -516,6 +532,11 @@ fn scene_of(interpreter: &Interpreter) -> Scene {
         y: 4_736_286i32.saturating_add(eqtb.dimen_par(DimenPar::VOffset)),
     };
     let mut scene = Scene::default();
+    for name in PROLOGUE {
+        if let Some(text) = prologue_text(inputs, name) {
+            scene.prologue(&text);
+        }
+    }
     for page in interpreter.pages() {
         if let Node::VList(list) = page {
             scene.push_page_on(list, &fonts, paper);
