@@ -563,6 +563,9 @@ struct Resolved {
     name: Box<[u8]>,
     file: String,
     encoding: Option<Vec<Option<Box<[u8]>>>>,
+    /// A virtual font: the program lives in its base fonts, and `file` is
+    /// empty.
+    virtual_font: Option<prelum_font_tfm::vf::VirtualFont>,
 }
 
 /// The programs the scene's fonts need, in the order the scene first uses
@@ -575,37 +578,77 @@ fn resolve(
     scene: &Scene,
     map: &prelum_font_tfm::Map,
     encoding_dirs: &[PathBuf],
+    dirs: &[PathBuf],
 ) -> Option<Vec<Resolved>> {
     let mut resolved: Vec<Resolved> = Vec::new();
     for font in scene.fonts() {
         if resolved.iter().any(|known| known.name == font.name) {
             continue;
         }
-        let entry = map.get(&font.name);
-        let file = match entry {
-            Some(entry) => entry.file.clone(),
-            None => format!("{}.pfb", String::from_utf8_lossy(&font.name)),
-        };
-        let encoding = entry
-            .and_then(|entry| entry.encoding.as_deref())
-            .map(|name| {
-                let data = read_named(encoding_dirs, name);
-                match data {
-                    Some(data) => prelum_font_tfm::Encoding::parse(&data),
-                    None => {
-                        eprintln!("prelum: cannot find {name}");
-                        prelum_font_tfm::Encoding::parse(b"")
+        // A virtual font has no program of its own: its `.vf` says which
+        // real font each character comes from, and those are what get
+        // loaded.  `ptmb8t` is one -- T1 Times bold -- and asking for
+        // `ptmb8t.pfb` is asking for a file that never exists.
+        if let Some(bytes) = read(dirs, &font.name, "vf") {
+            if let Some(vf) = prelum_font_tfm::vf::VirtualFont::parse(&bytes) {
+                resolved.push(Resolved {
+                    name: font.name.clone(),
+                    file: String::new(),
+                    encoding: None,
+                    virtual_font: Some(vf.clone()),
+                });
+                // A base font is an ordinary font: the map names its
+                // program and its encoding, and the encoding is what makes
+                // its codes mean the characters the `.vf` picked.
+                for base in &vf.fonts {
+                    if base.is_empty()
+                        || resolved
+                            .iter()
+                            .any(|known| known.name.as_ref() == base.as_slice())
+                    {
+                        continue;
                     }
+                    resolved.push(entry(base, map, encoding_dirs, dirs));
                 }
-            })
-            .map(|encoding| encoding.names().to_vec());
-        resolved.push(Resolved {
-            name: font.name.clone(),
-            file,
-            encoding,
-        });
+                continue;
+            }
+        }
+        resolved.push(entry(&font.name, map, encoding_dirs, dirs));
     }
     Some(resolved)
+}
+
+/// One font, as the map names it: the program file and the encoding.
+fn entry(
+    name: &[u8],
+    map: &prelum_font_tfm::Map,
+    encoding_dirs: &[PathBuf],
+    dirs: &[PathBuf],
+) -> Resolved {
+    let found = map.get(name);
+    let file = match found {
+        Some(found) => found.file.clone(),
+        None => format!("{}.pfb", String::from_utf8_lossy(name)),
+    };
+    let encoding = found
+        .and_then(|found| found.encoding.as_deref())
+        .map(|name| {
+            let data = read_named(encoding_dirs, name).or_else(|| read_named(dirs, name));
+            match data {
+                Some(data) => prelum_font_tfm::Encoding::parse(&data),
+                None => {
+                    eprintln!("prelum: cannot find {name}");
+                    prelum_font_tfm::Encoding::parse(b"")
+                }
+            }
+        })
+        .map(|encoding| encoding.names().to_vec());
+    Resolved {
+        name: name.to_vec().into_boxed_slice(),
+        file,
+        encoding,
+        virtual_font: None,
+    }
 }
 
 /// Whether a program file is an OpenType font rather than a Type1 one.
@@ -624,7 +667,17 @@ fn library(
     encoding_dirs: &[PathBuf],
 ) -> Option<Library> {
     let mut library = Library::new();
-    for resolved in resolve(scene, map, encoding_dirs)? {
+    for resolved in resolve(scene, map, encoding_dirs, dirs)? {
+        if resolved.virtual_font.is_some() {
+            // Embedding a virtual font means embedding its base font and
+            // rewriting the codes, which this mode does not do yet.  Say so
+            // rather than writing text in a face that is not there.
+            eprintln!(
+                "prelum: {} is a virtual font; the embedded mode cannot set it, use --outlines",
+                String::from_utf8_lossy(&resolved.name)
+            );
+            return None;
+        }
         let Some(program) = read_named(dirs, &resolved.file) else {
             eprintln!("prelum: cannot find {}", resolved.file);
             return None;
@@ -656,6 +709,8 @@ struct FontEntry {
 
 /// The two outline formats the driver can read.
 enum Program {
+    /// A virtual font: the glyphs are in its base fonts.
+    Virtual(prelum_font_tfm::vf::VirtualFont),
     /// A Type1 charstring program.
     Type1(prelum_type1::Type1),
     /// An OpenType font, whose shape is `glyf` or `CFF `.
@@ -676,7 +731,15 @@ impl Fonts {
         encoding_dirs: &[PathBuf],
     ) -> Option<Fonts> {
         let mut fonts = Fonts { fonts: Vec::new() };
-        for resolved in resolve(scene, map, encoding_dirs)? {
+        for resolved in resolve(scene, map, encoding_dirs, dirs)? {
+            if let Some(vf) = &resolved.virtual_font {
+                fonts.fonts.push(FontEntry {
+                    name: resolved.name,
+                    program: Program::Virtual(vf.clone()),
+                    encoding: None,
+                });
+                continue;
+            }
             let Some(program) = read_named(dirs, &resolved.file) else {
                 eprintln!("prelum: cannot find {}", resolved.file);
                 return None;
@@ -719,14 +782,32 @@ impl prelum_svg::Glyphs for Fonts {
             .fonts
             .iter()
             .find(|entry| entry.name.as_ref() == font.name.as_ref())?;
+        // A virtual font hands the work to the font its `.vf` names, at the
+        // code that font uses for the same character.
+        if let Program::Virtual(vf) = &entry.program {
+            let (base, base_code) = vf.glyph(code)?;
+            let base = self
+                .fonts
+                .iter()
+                .find(|entry| entry.name.as_ref() == base)?;
+            return outline_of(base, font.size, base_code);
+        }
+        outline_of(entry, font.size, code)
+    }
+}
+
+/// A glyph from one program, at the font's size.
+fn outline_of(entry: &FontEntry, size: i32, code: u32) -> Option<GlyphPath> {
+    {
         match &entry.program {
-            Program::Type1(type1) => type1.outline(code, font.size).ok().flatten(),
+            Program::Virtual(_) => None,
+            Program::Type1(type1) => type1.outline(code, size).ok().flatten(),
             Program::OpenType(otf) => {
                 let glyph = match &entry.encoding {
                     Some(names) => otf.glyph_id(names.get(code as usize)?.as_deref()?),
                     None => otf.glyph_id_for_char(char::from_u32(code)?),
                 }?;
-                otf.outline(glyph, font.size).ok().flatten()
+                otf.outline(glyph, size).ok().flatten()
             }
         }
     }
