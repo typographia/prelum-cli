@@ -272,7 +272,7 @@ fn compile(options: &Options) -> u8 {
             return USAGE;
         }
         #[cfg(feature = "lua")]
-        interpreter.set_lua_source(Box::new(LuaHook(prelum_lua::Lua::new())));
+        interpreter.set_lua_source(Box::new(LuaHook(prelum_lua::Lua::with_roots(&inputs))));
         #[cfg(not(feature = "lua"))]
         {
             eprintln!("prelum: --lua needs a build with the `lua` feature");
@@ -897,12 +897,23 @@ struct LuaHook(prelum_lua::Lua);
 
 #[cfg(feature = "lua")]
 impl prelum_expand::LuaSource for LuaHook {
-    fn run(&mut self, code: &[u8]) -> Result<Vec<u8>, String> {
+    fn run(&mut self, code: &[u8]) -> Result<prelum_expand::LuaOutput, String> {
         // A chunk is source text, and Lua's own scanner is UTF-8; the bytes
         // the document wrote are not, in general.
         let code = std::str::from_utf8(code)
             .map_err(|_| "the chunk is not valid UTF-8".to_string())?;
-        self.0.run(code).map_err(|error| error.to_string())
+        let output = self.0.run(code).map_err(|error| error.to_string())?;
+        Ok(prelum_expand::LuaOutput {
+            chunks: output
+                .chunks
+                .into_iter()
+                .map(|chunk| prelum_expand::LuaChunk {
+                    text: chunk.text,
+                    other: chunk.other,
+                })
+                .collect(),
+            primitives: output.primitives,
+        })
     }
 }
 
