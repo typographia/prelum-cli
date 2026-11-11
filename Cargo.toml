@@ -15,6 +15,10 @@ path = "src/main.rs"
 # Passed through to the writer: path data spelled the way dvisvgm spells
 # it, so that a pixel comparison is not measuring the spelling.
 dvisvgm-paths = ["prelum-svg/dvisvgm-paths"]
+# `\directlua`: the interpreter links a C Lua, so the feature is native
+# only and a wasm build leaves it off.  Without it the primitive still
+# exists and reports that there is no Lua.
+lua = ["dep:prelum-lua", "prelum-lua/lua"]
 
 [dependencies]
 prelum-box = { path = "../prelum-box" }
@@ -24,6 +28,7 @@ prelum-font-tfm = { path = "../prelum-font-tfm" }
 prelum-font-otf = { path = "../prelum-font-otf" }
 prelum-format = { path = "../prelum-format" }
 prelum-input = { path = "../prelum-input" }
+prelum-lua = { path = "../prelum-lua", optional = true }
 prelum-scene = { path = "../prelum-scene" }
 prelum-svg = { path = "../prelum-svg" }
 prelum-type1 = { path = "../prelum-type1" }

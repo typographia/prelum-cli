@@ -111,6 +111,10 @@ struct Options {
     outlines: bool,
     /// A dumped format to load before the document, if `--format` said.
     format: Option<PathBuf>,
+    /// Run documents with a Lua interpreter: `\directlua` is defined and
+    /// its chunks run.  Off by default, because the name is LuaTeX's alone
+    /// and a pdfTeX run must leave it undefined.
+    lua: bool,
     /// Start as iniTeX does -- every parameter zero and every character
     /// "other" -- instead of in the state plain.tex leaves behind, if `-ini`
     /// said.  Building a format is the reason this exists: latex.ltx tests
@@ -133,6 +137,7 @@ impl Options {
             map_files: Vec::new(),
             encoding_dirs: Vec::new(),
             outlines: false,
+            lua: false,
             format: None,
             ini: false,
             target: Target::Svg,
@@ -175,6 +180,7 @@ impl Options {
                     options.format = Some(PathBuf::from(take(args, &mut at, "--format")?));
                 }
                 "--outlines" => options.outlines = true,
+                "--lua" => options.lua = true,
                 "-ini" | "--ini" => options.ini = true,
                 "-T" => {
                     let target = take(args, &mut at, "-T")?;
@@ -257,6 +263,22 @@ fn compile(options: &Options) -> u8 {
     interpreter.set_file_source(Box::new(Files {
         dirs: inputs.clone(),
     }));
+    // `\directlua` is LuaTeX's, and a pdfTeX run leaves it undefined --
+    // `latex.ltx` tells the engines apart by that test.  `--lua` defines it
+    // for a document, never for a format.
+    if options.lua {
+        if options.ini {
+            eprintln!("prelum: --lua is for a document, not for a format");
+            return USAGE;
+        }
+        #[cfg(feature = "lua")]
+        interpreter.set_lua_source(Box::new(LuaHook(prelum_lua::Lua::new())));
+        #[cfg(not(feature = "lua"))]
+        {
+            eprintln!("prelum: --lua needs a build with the `lua` feature");
+            return IO;
+        }
+    }
     interpreter.set_jobname(&job_name(options, &path));
     // `\openout` writes where the output goes, so a document that writes its
     // own `.aux` does not scatter files next to the sources.
@@ -866,6 +888,21 @@ impl FileSource for Files {
         self.dirs
             .iter()
             .find_map(|dir| std::fs::read(dir.join(&file)).ok())
+    }
+}
+
+/// `\directlua`'s interpreter, when the build has one.
+#[cfg(feature = "lua")]
+struct LuaHook(prelum_lua::Lua);
+
+#[cfg(feature = "lua")]
+impl prelum_expand::LuaSource for LuaHook {
+    fn run(&mut self, code: &[u8]) -> Result<Vec<u8>, String> {
+        // A chunk is source text, and Lua's own scanner is UTF-8; the bytes
+        // the document wrote are not, in general.
+        let code = std::str::from_utf8(code)
+            .map_err(|_| "the chunk is not valid UTF-8".to_string())?;
+        self.0.run(code).map_err(|error| error.to_string())
     }
 }
 
