@@ -913,6 +913,24 @@ impl prelum_expand::LuaSource for LuaHook {
                 })
                 .collect(),
             primitives: output.primitives,
+            boxes: output
+                .boxes
+                .into_iter()
+                .map(|moved| match moved {
+                    prelum_lua::BoxMove::Read { register, handle } => {
+                        prelum_expand::BoxMove::Read { register, handle }
+                    }
+                    prelum_lua::BoxMove::Copy { from, to } => {
+                        prelum_expand::BoxMove::Copy { from, to }
+                    }
+                    prelum_lua::BoxMove::Write { register, handle } => {
+                        prelum_expand::BoxMove::Write { register, handle }
+                    }
+                    prelum_lua::BoxMove::Clear { register } => {
+                        prelum_expand::BoxMove::Clear { register }
+                    }
+                })
+                .collect(),
         })
     }
 }
