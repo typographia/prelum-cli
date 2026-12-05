@@ -44,8 +44,14 @@ fn search(dirs: &[&str], root: &Path, flag: &str) -> Vec<String> {
         .collect()
 }
 
+/// Tests run in parallel; the format is one file, so its build is serialized.
+static FORMAT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// The dumped plain format, built once and reused.
 fn format(root: &Path) -> PathBuf {
+    let _guard = FORMAT_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let cache = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
     let format = cache.join("plain-driver.fmt");
     let plain = root.join("tex/plain/base/plain.tex");
