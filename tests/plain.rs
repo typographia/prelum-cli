@@ -428,3 +428,118 @@ fn a_refused_page_lastbox_sets_the_same_page_as_pdftex() {
         &commands(&dir.join("reference.dvi")),
     );
 }
+
+/// A format with e-TeX's `\savinghyphcodes` set when `\patterns` runs: the
+/// saved `\lccode` values say `a` is `a`, while the format's current ones
+/// say it is no letter.  pdftex only enables e-TeX in a format built in
+/// extended mode (the `*` argument that `fmtutil` passes), so the two
+/// drivers differ.
+fn savinghyphcodes_formats(root: &Path) -> (PathBuf, PathBuf) {
+    let ours = scratch("savinghyphcodes-port");
+    let theirs = scratch("savinghyphcodes-pdftex");
+
+    let driver = ours.join("saving.tex");
+    std::fs::write(
+        &driver,
+        "\\input plain\n\\savinghyphcodes=1 \\lccode`a=`a \\patterns{a1a} \\lccode`a=0\n\\dump\n",
+    )
+    .expect("the port's driver is written");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_prelum"));
+    command
+        .arg("-ini")
+        .arg(&driver)
+        .args(["--output-directory", &ours.to_string_lossy()]);
+    command.args(search(INPUTS, root, "--input-dir"));
+    command.args(search(FONTS, root, "--font-dir"));
+    let run = command.output().expect("the binary runs");
+    assert!(
+        run.status.success(),
+        "the port did not dump the format: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    let driver = theirs.join("saving.tex");
+    std::fs::write(
+        &driver,
+        concat!(
+            "\\input pdftexconfig.tex\n\\input etex.src\n\\input pdftexmagfix.tex\n",
+            "\\savinghyphcodes=1 \\lccode`a=`a \\patterns{a1a} \\lccode`a=0\n\\dump\n",
+        ),
+    )
+    .expect("pdftex's driver is written");
+    let run = Command::new("pdftex")
+        .current_dir(&theirs)
+        .args(["-ini", "-interaction=batchmode", "*saving.tex"])
+        .output()
+        .expect("pdftex runs");
+    assert!(
+        run.status.success(),
+        "pdftex did not dump the format: {}",
+        String::from_utf8_lossy(&run.stdout)
+    );
+
+    let ours = ours.join("saving.fmt");
+    let theirs = theirs.join("saving.fmt");
+    assert!(ours.exists() && theirs.exists(), "both formats were dumped");
+    (ours, theirs)
+}
+
+/// With `\savinghyphcodes`, a document hyphenates with the codes its format
+/// saved even after `\lccode` changed; both engines must break the same
+/// words with the same hyphens (etex.ch:6289).
+#[test]
+fn a_dumped_savinghyphcodes_format_sets_the_same_page_as_pdftex() {
+    let Some(root) = texlive() else {
+        return;
+    };
+    if Command::new("pdftex").arg("--version").output().is_err() {
+        return;
+    }
+    let (our_format, their_format) = savinghyphcodes_formats(&root);
+    let body = "\\lefthyphenmin=1 \\righthyphenmin=1 \\pretolerance=-1 \\tolerance=10000\n\
+                \\hsize=60pt \\parindent=0pt aaaa aaaa aaaa\\par\n\\bye\n";
+
+    let our_dir = scratch("savinghyphcodes-doc");
+    let tex = our_dir.join("saving.tex");
+    std::fs::write(&tex, body).expect("the document is written");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_prelum"));
+    command
+        .arg(&tex)
+        .args(["-T", "dvi", "--output-directory"])
+        .arg(&our_dir)
+        .args(["--format"])
+        .arg(&our_format);
+    command.args(search(INPUTS, &root, "--input-dir"));
+    command.args(search(FONTS, &root, "--font-dir"));
+    let run = command.output().expect("the binary runs");
+    assert_eq!(
+        run.status.code(),
+        Some(0),
+        "the port failed: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    let their_dir = scratch("savinghyphcodes-ref");
+    std::fs::write(their_dir.join("saving.tex"), body).expect("the document is written");
+    let run = Command::new("pdftex")
+        .current_dir(&their_dir)
+        .args([
+            "-interaction=batchmode",
+            "-output-format=dvi",
+            &format!("-fmt={}", their_format.display()),
+            "saving.tex",
+        ])
+        .output()
+        .expect("pdftex runs");
+    assert!(
+        run.status.success(),
+        "pdftex failed: {}",
+        String::from_utf8_lossy(&run.stdout)
+    );
+
+    assert_same_commands(
+        "savinghyphcodes",
+        &commands(&our_dir.join("saving.dvi")),
+        &commands(&their_dir.join("saving.dvi")),
+    );
+}
