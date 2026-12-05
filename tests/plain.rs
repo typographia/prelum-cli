@@ -178,6 +178,15 @@ const DOCUMENTS: &[(&str, &str)] = &[
          alpha tau omega pi omega lambda mu antidisestablishment epsilon\\par\n\\bye\n",
     ),
     (
+        // The emergency pass: with \emergencystretch the final pass must
+        // keep the last active node alive with artificial demerits, even
+        // when its badness is infinite (tex.web:16769), or a forced break
+        // disappears and the paragraph is set as one overfull line.
+        "emergency",
+        "\\hsize=165pt \\parindent=1em \\emergencystretch=3em\n\
+         the tau antidisestablishment four omega ten\\break efficient xi lazy mu\\par\n\\bye\n",
+    ),
+    (
         "vsplit",
         "\\setbox0=\\vbox{\\hbox{A}\\vskip2pt\\hbox{B}\\vskip2pt\\hbox{C}}\n\
          \\setbox2=\\vsplit0 to 10pt\n\\box2\n\\box0\n\\bye\n",
