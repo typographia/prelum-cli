@@ -227,6 +227,12 @@ const DOCUMENTS: &[(&str, &str)] = &[
         "\\valign{&\\vfil#\\cr a&b\\cr}\n\\bye\n",
     ),
     (
+        // The tabskip before the first column is part of the prototype: a
+        // \valign after a \halign measures its columns with all the skips.
+        "valign-tabskip",
+        "\\tabskip=1em\n\\halign{&\\hfil#\\cr a&b\\cr \\noalign{\\vskip 2pt} c&d\\cr}\n\\vskip 3pt\n\\valign{&\\vfil#\\cr a&b\\cr}\n\\bye\n",
+    ),
+    (
         // An insertion in a vbox.
         "insert",
         "\\setbox0=\\vbox{\\insert0{\\vskip 1pt}Y}\\box0\\par\n\\bye\n",
