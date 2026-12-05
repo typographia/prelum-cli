@@ -206,6 +206,17 @@ const DOCUMENTS: &[(&str, &str)] = &[
          alpha office waffle efficient difficult antidisestablishment\\par\n\\bye\n",
     ),
     (
+        // Leaders of both kinds, a running \vbox, a rule, \vcenter and the
+        // math style selectors.
+        "leaders",
+        "\\setbox0=\\hbox to 5em{\\cleaders\\hbox{a}\\hfil}\\box0\\par\n\
+         \\setbox0=\\hbox to 5em{\\xleaders\\hbox{ab}\\hfil}\\box0\\par\n\
+         \\setbox0=\\vbox to 3em{\\vfil\\hbox{a}}\\box0\\par\n\
+         \\hrule height 2pt width 3em\\par\n\\vskip 2pt\n\
+         \\setbox0=\\hbox{$\\vcenter{\\hbox{a}\\hbox{b}}$}\\box0\\par\n\
+         $\\mathchoice{D}{T}{S}{SS}$\\par\n$\\displaystyle a\\over b$\\par\n\\bye\n",
+    ),
+    (
         // An alignment with a \noalign row.
         "align",
         "\\tabskip=1em \\halign{&\\hfil#\\cr a&b\\cr \\noalign{\\vskip 2pt} c&d\\cr}\n\\bye\n",
