@@ -1033,6 +1033,20 @@ impl FileSource for Files {
             .iter()
             .find_map(|dir| std::fs::read(dir.join(&file)).ok())
     }
+
+    fn modified(&mut self, name: &str) -> Option<std::time::SystemTime> {
+        let file = if Path::new(name).extension().is_some() {
+            name.to_string()
+        } else {
+            format!("{name}.tex")
+        };
+        self.dirs.iter().find_map(|dir| {
+            std::fs::metadata(dir.join(&file))
+                .ok()?
+                .modified()
+                .ok()
+        })
+    }
 }
 
 /// `\directlua`'s interpreter, when the build has one.
