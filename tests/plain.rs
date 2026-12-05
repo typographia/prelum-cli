@@ -187,6 +187,25 @@ const DOCUMENTS: &[(&str, &str)] = &[
          the tau antidisestablishment four omega ten\\break efficient xi lazy mu\\par\n\\bye\n",
     ),
     (
+        // A \chardef character at the start of a paragraph starts it, as a
+        // character token does (tex.web:21100).
+        "chardef",
+        "\\hsize=80pt {\\ss strasse} alpha beta gamma delta epsilon zeta eta theta iota\\par\n\\bye\n",
+    ),
+    (
+        // TeX reconstitutes a hyphenated word, so the unbroken word keeps
+        // the ligature across the point (tex.web:17787).
+        "reconstitute",
+        "\\hsize=200pt \\pretolerance=-1\n\
+         alpha office waffle efficient difficult antidisestablishment\\par\n\\bye\n",
+    ),
+    (
+        // The hyphen comes from the word's own font; a \tt word must not
+        // take the paragraph's \rm hyphen (tex.web:17558).
+        "tthyph",
+        "\\hsize=60pt \\pretolerance=-1 a {\\tt typewriter} omega\\par\n\\bye\n",
+    ),
+    (
         "vsplit",
         "\\setbox0=\\vbox{\\hbox{A}\\vskip2pt\\hbox{B}\\vskip2pt\\hbox{C}}\n\
          \\setbox2=\\vsplit0 to 10pt\n\\box2\n\\box0\n\\bye\n",
