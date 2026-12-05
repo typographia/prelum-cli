@@ -25,8 +25,8 @@ use prelum_box::Node;
 use prelum_expand::eqtb::DimenPar;
 use prelum_expand::{DiagnosticKind, FileSource, FontSource, Interpreter, Stop};
 use prelum_font_otf::Font as OpenType;
-use prelum_input::{BytesSource, Catcode, CatcodeTable, Lexer, Token};
-use prelum_scene::{Font, Scene};
+use prelum_input::{BytesSource, Catcode, CatcodeTable, Lexer, Personality, Token};
+use prelum_scene::{CodeSpace, Font, FontId, Scene};
 use prelum_type1::{Library, Path as GlyphPath};
 
 /// Exit codes, as `docs/07-spec.md` 10.1 gives them.
@@ -62,11 +62,34 @@ fn main() -> ExitCode {
         };
     }
     if args.first().map(String::as_str) == Some("tokens") {
-        let Some(path) = args.get(1) else {
+        let mut personality = Personality::PdfTeX;
+        let mut path = None;
+        let mut at = 1;
+        while at < args.len() {
+            match args[at].as_str() {
+                "--personality" => {
+                    at += 1;
+                    let Some(name) = args.get(at) else {
+                        usage();
+                        return ExitCode::from(USAGE);
+                    };
+                    match Personality::from_name(name) {
+                        Some(found) => personality = found,
+                        None => {
+                            eprintln!("prelum: --personality {name} is not pdftex or xetex");
+                            return ExitCode::from(USAGE);
+                        }
+                    }
+                }
+                other => path = Some(other),
+            }
+            at += 1;
+        }
+        let Some(path) = path else {
             usage();
             return ExitCode::from(USAGE);
         };
-        return match dump_tokens(path) {
+        return match dump_tokens(path, personality) {
             Ok(()) => ExitCode::from(OK),
             Err(error) => {
                 eprintln!("prelum: {path}: {error}");
@@ -122,6 +145,8 @@ struct Options {
     ini: bool,
     /// What to write: the scene as SVG, or the page list as DVI.
     target: Target,
+    /// Which engine to be: `pdftex` (the default) or `xetex`.
+    personality: Personality,
 }
 
 impl Options {
@@ -141,6 +166,7 @@ impl Options {
             format: None,
             ini: false,
             target: Target::Svg,
+            personality: Personality::PdfTeX,
         };
         let mut at = 0;
         let mut input = None;
@@ -179,6 +205,11 @@ impl Options {
                 "--format" => {
                     options.format = Some(PathBuf::from(take(args, &mut at, "--format")?));
                 }
+                "--personality" => {
+                    let name = take(args, &mut at, "--personality")?;
+                    options.personality = Personality::from_name(&name)
+                        .ok_or_else(|| format!("--personality {name} is not pdftex or xetex"))?;
+                }
                 "--outlines" => options.outlines = true,
                 "--lua" => options.lua = true,
                 "-ini" | "--ini" => options.ini = true,
@@ -187,6 +218,7 @@ impl Options {
                     options.target = match target.as_str() {
                         "svg" => Target::Svg,
                         "dvi" => Target::Dvi,
+                        "xdv" => Target::Xdv,
                         other => return Err(format!("-T {other} is not a target")),
                     };
                 }
@@ -217,6 +249,23 @@ fn take(args: &[String], at: &mut usize, option: &str) -> Result<String, String>
 
 /// Typeset, write the SVG and the log, and say how it went.
 fn compile(options: &Options) -> u8 {
+    // A personality and a target have to agree on the DVI family.  XDV is the
+    // only page-list format an OpenType font can be written in -- a native
+    // font has no fnt_def and a glyph id has no set1 -- so a xetex run asked
+    // for DVI is refused rather than made into a file xdvipdfmx would misread
+    // (docs/08 F5, docs/12 7.2).  The reverse would write a DVI id byte for a
+    // file whose glyphs are not TFM codes.
+    match (options.personality, options.target) {
+        (Personality::XeTeX, Target::Dvi) => {
+            eprintln!("prelum: the xetex personality writes XDV, not DVI; use -T xdv");
+            return USAGE;
+        }
+        (Personality::PdfTeX, Target::Xdv) => {
+            eprintln!("prelum: the pdftex personality writes DVI, not XDV; use -T dvi");
+            return USAGE;
+        }
+        _ => {}
+    }
     let path = source_path(&options.input);
     let source = match std::fs::read(&path) {
         Ok(source) => source,
@@ -250,14 +299,30 @@ fn compile(options: &Options) -> u8 {
 
     let mut interpreter = match &options.format {
         Some(format) => match load_format(format) {
-            Ok(interpreter) => interpreter,
+            Ok(interpreter) if interpreter.personality() == options.personality => interpreter,
+            // A format records the personality that wrote it, and the two
+            // are not interchangeable: the primitive table differs, so a
+            // pdftex image read by xetex would bind the wrong meanings
+            // (docs/08 F10).
+            Ok(interpreter) => {
+                eprintln!(
+                    "prelum: {} was written by the {} personality, not {}",
+                    format.display(),
+                    interpreter.personality().name(),
+                    options.personality.name()
+                );
+                return USAGE;
+            }
             Err(code) => return code,
         },
         // iniTeX fills the tables and nothing else: every parameter is zero
         // and every character is "other", which is the state latex.ltx tests
         // for before it trusts the engine (latex.ltx:98).
-        None if options.ini => Interpreter::new(CatcodeTable::initex()),
-        None => Interpreter::plain(CatcodeTable::plain()),
+        None if options.ini => Interpreter::with_personality(
+            options.personality,
+            CatcodeTable::initex(),
+        ),
+        None => Interpreter::plain_with_personality(options.personality, CatcodeTable::plain()),
     };
     interpreter.set_font_source(Box::new(Files { dirs: dirs.clone() }));
     interpreter.set_file_source(Box::new(Files {
@@ -299,7 +364,7 @@ fn compile(options: &Options) -> u8 {
         return write_format(options, &path, &interpreter);
     }
 
-    if options.target == Target::Dvi {
+    if options.target != Target::Svg {
         return write_dvi(options, &path, &interpreter, stop);
     }
 
@@ -376,6 +441,8 @@ enum Target {
     Svg,
     /// The page list, as DVI (docs/01-architecture.md).
     Dvi,
+    /// The page list, as XDV: the xetex personality's DVI-family format.
+    Xdv,
 }
 
 /// The font table the DVI writer needs: name, checksum and sizes.
@@ -397,8 +464,12 @@ impl prelum_dvi::FontTable for DviFonts<'_> {
     }
 }
 
-/// \shipout to a DVI file: the page list, not the scene.
+/// \shipout to DVI or XDV: the page list, not the scene.
 fn write_dvi(options: &Options, input: &Path, interpreter: &Interpreter, stop: Stop) -> u8 {
+    let (format, extension) = match options.target {
+        Target::Xdv => (prelum_dvi::DviFormat::Xdv, "xdv"),
+        _ => (prelum_dvi::DviFormat::Dvi, "dvi"),
+    };
     let eqtb = interpreter.expander().eqtb();
     // Every shipped page, hbox or vbox: `ship_out` takes either
     // (tex.web:12738), so filtering to vboxes would drop `\shipout\hbox{x}`.
@@ -408,9 +479,9 @@ fn write_dvi(options: &Options, input: &Path, interpreter: &Interpreter, stop: S
     let counts = interpreter.page_counts();
     let comment = format!("prelum {}", env!("CARGO_PKG_VERSION"));
     let fonts = DviFonts { eqtb };
-    let bytes = prelum_dvi::write(pages, &fonts, comment.as_bytes(), counts);
+    let bytes = prelum_dvi::write_as(format, pages, &fonts, comment.as_bytes(), counts);
 
-    let output = output_path(options, input, "dvi");
+    let output = output_path(options, input, extension);
     if let Some(parent) = output.parent() {
         if !parent.as_os_str().is_empty() {
             if let Err(error) = std::fs::create_dir_all(parent) {
@@ -535,15 +606,23 @@ fn prologue_text(dirs: &[PathBuf], name: &str) -> Option<String> {
 
 fn scene_of(interpreter: &Interpreter, inputs: &[PathBuf]) -> Scene {
     let eqtb = interpreter.expander().eqtb();
-    let fonts: Vec<Font> = (0..eqtb.font_count())
-        .map(|index| {
-            let font = eqtb.font(u16::try_from(index).unwrap_or(0));
-            Font {
-                name: font.name.clone(),
-                size: font.size,
-            }
-        })
-        .collect();
+    // Each font's glyph code means what its metrics say: a TFM's code is a
+    // slot in an encoding, an OpenType font's is a glyph id (docs/12 7.1).
+    let mut fonts = Vec::with_capacity(eqtb.font_count());
+    let mut spaces = Vec::with_capacity(eqtb.font_count());
+    for index in 0..eqtb.font_count() {
+        let font = eqtb.font(u16::try_from(index).unwrap_or(0));
+        spaces.push(
+            match font.metrics.as_ref().and_then(|metrics| metrics.open_type()) {
+                Some(_) => CodeSpace::GlyphId,
+                None => CodeSpace::Tex,
+            },
+        );
+        fonts.push(Font {
+            name: font.name.clone(),
+            size: font.size,
+        });
+    }
     // The DVI page's origin is one inch in from the paper's corner, shifted
     // by `\hoffset` and `\voffset`; the sheet's size comes from the
     // document's `papersize` special or, failing that, from the page box.
@@ -554,6 +633,11 @@ fn scene_of(interpreter: &Interpreter, inputs: &[PathBuf]) -> Scene {
         y: 4_736_286i32.saturating_add(eqtb.dimen_par(DimenPar::VOffset)),
     };
     let mut scene = Scene::default();
+    // A `psfile=` is a file name, and dvips resolves one against its search
+    // path; the engine's is the same list `\input` uses.
+    for dir in inputs {
+        scene.add_input_dir(dir);
+    }
     for name in PROLOGUE {
         if let Some(text) = prologue_text(inputs, name) {
             scene.prologue(&text);
@@ -561,7 +645,7 @@ fn scene_of(interpreter: &Interpreter, inputs: &[PathBuf]) -> Scene {
     }
     for page in interpreter.pages() {
         if let Node::VList(list) = page {
-            scene.push_page_on(list, &fonts, paper);
+            scene.push_page_on_coded(list, &fonts, &spaces, paper);
         }
     }
     scene
@@ -588,6 +672,8 @@ struct Resolved {
     /// A virtual font: the program lives in its base fonts, and `file` is
     /// empty.
     virtual_font: Option<prelum_font_tfm::vf::VirtualFont>,
+    /// How the scene's glyph codes are read for this font.
+    space: CodeSpace,
 }
 
 /// The programs the scene's fonts need, in the order the scene first uses
@@ -603,9 +689,29 @@ fn resolve(
     dirs: &[PathBuf],
 ) -> Option<Vec<Resolved>> {
     let mut resolved: Vec<Resolved> = Vec::new();
-    for font in scene.fonts() {
+    for (index, font) in scene.fonts().iter().enumerate() {
         if resolved.iter().any(|known| known.name == font.name) {
             continue;
+        }
+        let id = FontId(u16::try_from(index).unwrap_or(0));
+        let space = scene.code_space(id);
+        // A font loaded from a file name (a native OpenType font) is its own
+        // program: there is no map entry and no `NAME.pfb`.
+        if let Ok(text) = std::str::from_utf8(&font.name) {
+            // The name as written, or with the extension the engine tried
+            // when it had to guess: LaTeX asks for `[lmroman10-regular]` and
+            // the file is `lmroman10-regular.otf`, so the resolved program
+            // is whichever of those the directories hold.
+            if let Some(file) = open_type_file(dirs, text) {
+                resolved.push(Resolved {
+                    name: font.name.clone(),
+                    file,
+                    encoding: None,
+                    virtual_font: None,
+                    space,
+                });
+                continue;
+            }
         }
         // A virtual font has no program of its own: its `.vf` says which
         // real font each character comes from, and those are what get
@@ -618,6 +724,7 @@ fn resolve(
                     file: String::new(),
                     encoding: None,
                     virtual_font: Some(vf.clone()),
+                    space,
                 });
                 // A base font is an ordinary font: the map names its
                 // program and its encoding, and the encoding is what makes
@@ -630,12 +737,12 @@ fn resolve(
                     {
                         continue;
                     }
-                    resolved.push(entry(base, map, encoding_dirs, dirs));
+                    resolved.push(entry(base, map, encoding_dirs, dirs, CodeSpace::Tex));
                 }
                 continue;
             }
         }
-        resolved.push(entry(&font.name, map, encoding_dirs, dirs));
+        resolved.push(entry(&font.name, map, encoding_dirs, dirs, space));
     }
     Some(resolved)
 }
@@ -646,6 +753,7 @@ fn entry(
     map: &prelum_font_tfm::Map,
     encoding_dirs: &[PathBuf],
     dirs: &[PathBuf],
+    space: CodeSpace,
 ) -> Resolved {
     let found = map.get(name);
     let file = match found {
@@ -670,7 +778,27 @@ fn entry(
         file,
         encoding,
         virtual_font: None,
+        space,
     }
+}
+
+/// The OpenType program a scene font names, or `None` when there is none.
+///
+/// A name with an extension is the file itself.  A name without one --
+/// LaTeX's TU branch asks for `[lmroman10-regular]` -- is tried with the
+/// three OpenType extensions, the same guess the engine makes when it reads
+/// the font, so that the writer resolves the file the engine loaded.
+fn open_type_file(dirs: &[PathBuf], name: &str) -> Option<String> {
+    if is_opentype(name) {
+        return read_named(dirs, name).map(|_| name.to_string());
+    }
+    for extension in [".otf", ".ttf", ".ttc"] {
+        let file = format!("{name}{extension}");
+        if read_named(dirs, &file).is_some() {
+            return Some(file);
+        }
+    }
+    None
 }
 
 /// Whether a program file is an OpenType font rather than a Type1 one.
@@ -727,6 +855,9 @@ struct FontEntry {
     name: Box<[u8]>,
     program: Program,
     encoding: Option<Vec<Option<Box<[u8]>>>>,
+    /// Whether a glyph's code is a TFM code or an OpenType glyph id, which
+    /// is what `--outlines` needs when there is no encoding to map it.
+    space: CodeSpace,
 }
 
 /// The two outline formats the driver can read.
@@ -759,6 +890,7 @@ impl Fonts {
                     name: resolved.name,
                     program: Program::Virtual(vf.clone()),
                     encoding: None,
+                    space: resolved.space,
                 });
                 continue;
             }
@@ -792,6 +924,7 @@ impl Fonts {
                 name: resolved.name,
                 program,
                 encoding: resolved.encoding,
+                space: resolved.space,
             });
         }
         Some(fonts)
@@ -827,6 +960,9 @@ fn outline_of(entry: &FontEntry, size: i32, code: u32) -> Option<GlyphPath> {
             Program::OpenType(otf) => {
                 let glyph = match &entry.encoding {
                     Some(names) => otf.glyph_id(names.get(code as usize)?.as_deref()?),
+                    // A native page's code is already the glyph id; there is
+                    // no cmap step and no encoding file to consult.
+                    None if entry.space == CodeSpace::GlyphId => u16::try_from(code).ok(),
                     None => otf.glyph_id_for_char(char::from_u32(code)?),
                 }?;
                 otf.outline(glyph, size).ok().flatten()
@@ -873,6 +1009,14 @@ struct Files {
 
 impl FontSource for Files {
     fn read(&mut self, name: &[u8]) -> Option<Vec<u8>> {
+        // A native font is asked for by file name: `\font\x="[file.otf]"`
+        // reaches the host without the brackets (xetex.web:28340), and the
+        // extension says it is not a TFM.  A TFM has no extension of its own,
+        // so the two lookups do not overlap.
+        let text = std::str::from_utf8(name).ok()?;
+        if Path::new(text).extension().is_some() {
+            return read_named(&self.dirs, text);
+        }
         read(&self.dirs, name, "tfm")
     }
 }
@@ -944,7 +1088,9 @@ fn usage() {
          \n\
          OPTIONS:\n\
          \x20   -o FILE                 output path (default: JOBNAME.EXT)\n\
-         \x20   -T svg|dvi              what to write: the scene, or the page list\n\
+         \x20   -T svg|dvi|xdv          what to write: the scene, or the page list\n\
+         \x20                           (dvi under pdftex, xdv under xetex)\n\
+         \x20   --personality pdftex|xetex  which engine to be (default pdftex)\n\
          \x20   --jobname NAME          the name of the output and the log\n\
          \x20   --output-directory DIR  where they go\n\
          \x20   --font-dir DIR          where NAME.tfm and NAME.pfb live\n\
@@ -956,7 +1102,8 @@ fn usage() {
          \x20   -ini                    start as iniTeX, to build a format\n\
          \x20   -h, --help              this message\n\
          \n\
-         \x20   prelum tokens FILE       print the token stream of FILE\n\
+         \x20   prelum tokens [--personality pdftex|xetex] FILE\n\
+         \x20                           print the token stream of FILE\n\
          \x20   prelum dvi-diff A B      where two DVI files first disagree"
     );
 }
@@ -1068,9 +1215,9 @@ impl prelum_dvi::Metrics for TfmMetrics<'_> {
     }
 }
 
-fn dump_tokens(path: &str) -> std::io::Result<()> {
+fn dump_tokens(path: &str, personality: Personality) -> std::io::Result<()> {
     let source = BytesSource::from_path(path)?;
-    let mut lexer = Lexer::new(CatcodeTable::plain());
+    let mut lexer = Lexer::with_personality(personality, CatcodeTable::plain());
     lexer.push(Box::new(source));
 
     let out = std::io::stdout();
@@ -1079,7 +1226,7 @@ fn dump_tokens(path: &str) -> std::io::Result<()> {
     while let Some(token) = lexer.next_token() {
         let span = lexer.span();
         let text = match token {
-            Token::Char(c, cat) => format!("char {:?} ({})", c as char, cat_name(cat)),
+            Token::Char(c, cat) => format!("char {:?} ({})", c, cat_name(cat)),
             Token::Cs(cs) => format!(
                 "cs   \\{}",
                 String::from_utf8_lossy(lexer.interner().name(cs))

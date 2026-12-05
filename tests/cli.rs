@@ -134,6 +134,90 @@ fn a_document_becomes_a_dvi() {
     assert!(dir.join("hello.log").exists(), "a log is written too");
 }
 
+/// A page that needs no font, for the target tests.
+const RULE_PAGE: &str = r"\shipout\vbox{\hrule width 10pt}\end";
+
+#[test]
+fn the_personality_and_the_target_must_agree() {
+    // docs/08 F5: a xetex run asked for DVI is refused, not written; a pdftex
+    // run asked for XDV is the same mistake with the names swapped.
+    let dir = scratch("personality-target");
+    let tex = dir.join("page.tex");
+    std::fs::write(&tex, RULE_PAGE).expect("the document is written");
+
+    for (personality, target, message) in [
+        (
+            "xetex",
+            "dvi",
+            "the xetex personality writes XDV, not DVI",
+        ),
+        (
+            "pdftex",
+            "xdv",
+            "the pdftex personality writes DVI, not XDV",
+        ),
+    ] {
+        let out = prelum(&[
+            tex.to_str().expect("a path"),
+            "--personality",
+            personality,
+            "-T",
+            target,
+            "--output-directory",
+            dir.to_str().expect("a path"),
+        ]);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{} {target} must be a usage error: {}",
+            personality,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(message),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !dir.join("page.dvi").exists() && !dir.join("page.xdv").exists(),
+            "a refused run writes nothing"
+        );
+    }
+}
+
+#[test]
+fn the_target_names_the_format() {
+    let dir = scratch("target-format");
+    let tex = dir.join("page.tex");
+    std::fs::write(&tex, RULE_PAGE).expect("the document is written");
+
+    let cases = [("pdftex", "dvi", "dvi", 2), ("xetex", "xdv", "xdv", 7)];
+    for (personality, target, extension, id) in cases {
+        let out = prelum(&[
+            tex.to_str().expect("a path"),
+            "--personality",
+            personality,
+            "-T",
+            target,
+            "--jobname",
+            personality,
+            "--output-directory",
+            dir.to_str().expect("a path"),
+        ]);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{} {target}: {}",
+            personality,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let bytes = std::fs::read(dir.join(format!("{personality}.{extension}")))
+            .expect("the page list is there");
+        assert_eq!(bytes[0], 247, "the file starts with pre");
+        assert_eq!(bytes[1], id, "the format id byte");
+    }
+}
+
 #[test]
 fn a_document_writes_its_own_file() {
     let Some(fonts) = fonts() else { return };
@@ -244,4 +328,80 @@ fn an_unknown_control_sequence_is_a_typesetting_error() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+#[test]
+fn a_pdf_colour_stack_selects_the_paint_inside_its_pair() {
+    // pgf wraps a synced box in `pdf:bcolor [1]`/`pdf:bcolor [0]`; the
+    // paint between them takes the colour the pair selected, and
+    // `pdf:ecolor` puts the pair back.
+    let dir = scratch("bcolor");
+    let tex = dir.join("page.tex");
+    std::fs::write(
+        &tex,
+        r"\shipout\vbox{%
+\special{pdf:bcontent}%
+\special{pdf:code 0 0 1 rg}%
+\special{pdf:code 0 0 m 10 0 l 10 10 l 0 10 l h f}%
+\special{pdf:bcolor [0]}%
+\special{pdf:code 0 0 m 20 0 l 20 10 l 0 10 l h f}%
+\special{pdf:ecolor}%
+\special{pdf:code 0 0 m 30 0 l 30 10 l 0 10 l h f}%
+\special{pdf:econtent}%
+}\end",
+    )
+    .expect("the document is written");
+
+    let out = prelum(&[
+        tex.to_str().expect("a path"),
+        "-T",
+        "svg",
+        "--output-directory",
+        dir.to_str().expect("a path"),
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let svg = std::fs::read_to_string(dir.join("page.svg")).expect("the SVG is there");
+    assert_eq!(svg.matches("fill=\"#0000ff\"").count(), 2, "{svg}");
+    assert_eq!(svg.matches("fill=\"#000000\"").count(), 1, "{svg}");
+}
+
+#[test]
+fn an_extgstate_alpha_composites_the_form_it_names() {
+    // `pdf:put @resources <</ExtGState ...>>` plus `/GS1 gs` inside a form:
+    // the form composits at that alpha when it is placed.
+    let dir = scratch("alpha");
+    let tex = dir.join("page.tex");
+    std::fs::write(
+        &tex,
+        r"\shipout\vbox{%
+\special{pdf:bxobj @f width 10pt height 10pt}%
+\special{pdf:put @resources <</ExtGState <</GS1 <</ca 0.5>>>>>>}%
+\special{pdf:code /GS1 gs}%
+\special{pdf:code 0 0 10 10 re f}%
+\special{pdf:exobj}%
+\special{pdf:uxobj @f}%
+}\end",
+    )
+    .expect("the document is written");
+
+    let out = prelum(&[
+        tex.to_str().expect("a path"),
+        "-T",
+        "svg",
+        "--output-directory",
+        dir.to_str().expect("a path"),
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let svg = std::fs::read_to_string(dir.join("page.svg")).expect("the SVG is there");
+    assert!(svg.contains("opacity=\"0.5000\""), "{svg}");
 }

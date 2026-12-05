@@ -1,7 +1,7 @@
 [package]
 name = "prelum-cli"
 description = "The prelum command line."
-version = "0.0.2"
+version = "0.0.1"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/typographia/prelum-cli"
@@ -21,20 +21,20 @@ dvisvgm-paths = ["prelum-svg/dvisvgm-paths"]
 lua = ["dep:prelum-lua", "prelum-lua/lua"]
 
 [dependencies]
-prelum-box = { git = "https://github.com/typographia/prelum-box.git", rev = "28a0696cbe95718eff11b3fc9d4d7889a4156296"  }
-prelum-expand = { git = "https://github.com/typographia/prelum-expand.git", rev = "680e85c8f003364becd9fe9581dbf051760b5a9c"  }
-prelum-dvi = { git = "https://github.com/typographia/prelum-dvi.git", rev = "30d973ecdc27b075db8d7b203e0b3791b2385aa1"  }
-prelum-font-tfm = { git = "https://github.com/typographia/prelum-font-tfm.git", rev = "0aed60076b2d5d392fd0cf9761dd387621917ad0"  }
-prelum-font-otf = { git = "https://github.com/typographia/prelum-font-otf.git", rev = "00a6a9a29a4a8d031f61ca9a6fd5254063d9537d"  }
-prelum-format = { git = "https://github.com/typographia/prelum-format.git", rev = "bf76a03dec7b39242a668e9b4c5f31886dd232a6"  }
-prelum-input = { git = "https://github.com/typographia/prelum-input.git", rev = "7ec3607a8be262d1ee294f48692b84c47cfed623"  }
-prelum-lua = { git = "https://github.com/typographia/prelum-lua.git", rev = "80281b8fa455aee4f46d5d8cbb474e1470a0e6d4", optional = true  }
-prelum-scene = { git = "https://github.com/typographia/prelum-scene.git", rev = "c9cde4960e641adb5e1a85765f27d47691deeeb1"  }
-prelum-svg = { git = "https://github.com/typographia/prelum-svg.git", rev = "9468baa3d4f22855dcc45984be3c8d9e857d5399"  }
-prelum-type1 = { git = "https://github.com/typographia/prelum-type1.git", rev = "27f21b3dd644353069df840a6a47c630c92e1aa6"  }
+prelum-box = { git = "https://github.com/typographia/prelum-box.git", rev = "4c487d3239d44fda5defc4669be08b6936873c40"  }
+prelum-expand = { git = "https://github.com/typographia/prelum-expand.git", rev = "80f7039c8d7952518454e554b331983359f875a5"  }
+prelum-dvi = { git = "https://github.com/typographia/prelum-dvi.git", rev = "587003e4d8a4a00f754f0752968488b711cadef3"  }
+prelum-font-tfm = { git = "https://github.com/typographia/prelum-font-tfm.git", rev = "9b47770d5c20f542beee6452e962afe4ab15982a"  }
+prelum-font-otf = { git = "https://github.com/typographia/prelum-font-otf.git", rev = "c577e94a16473cf90d87d15e9b55201fca331f5e"  }
+prelum-format = { git = "https://github.com/typographia/prelum-format.git", rev = "6d84b21317a80f31668a42e21e0a372be56d612e"  }
+prelum-input = { git = "https://github.com/typographia/prelum-input.git", rev = "59f74734629216738791919415d5d769e51e8777"  }
+prelum-lua = { git = "https://github.com/typographia/prelum-lua.git", rev = "b3a96be34496f2189eb7c2b998c120034989df6f", optional = true  }
+prelum-scene = { git = "https://github.com/typographia/prelum-scene.git", rev = "4d790b0ca9d347d2873ddfe16946ddac5d06e487"  }
+prelum-svg = { git = "https://github.com/typographia/prelum-svg.git", rev = "fa885feb435bc5c19c20d0356dac00abc2b403e5"  }
+prelum-type1 = { git = "https://github.com/typographia/prelum-type1.git", rev = "90ec38587701cad68bae7910882840913bda1d99"  }
 
 [dev-dependencies]
-prelum-refgate = { git = "https://github.com/typographia/prelum-refgate.git", rev = "847cd34bc63f02e1d399e39ccf4ee649984289fa" }
+prelum-refgate = { git = "https://github.com/typographia/prelum-refgate.git", rev = "ce2256f0c5baff3c6ff7cbb23a5f19da7c85bd34"  }
 
 [lints.rust]
 unsafe_code = "forbid"
