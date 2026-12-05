@@ -15,7 +15,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use refgate::{ops, pdftex};
+use prelum_refgate::{ops, pdftex};
 
 /// cmr10.tfm and cmr10.pfb, from the reference tree.
 fn fonts() -> Option<PathBuf> {

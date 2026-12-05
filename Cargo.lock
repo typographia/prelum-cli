@@ -217,7 +217,7 @@ dependencies = [
 
 [[package]]
 name = "prelum-cli"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "prelum-box",
  "prelum-dvi",
@@ -227,10 +227,10 @@ dependencies = [
  "prelum-format",
  "prelum-input",
  "prelum-lua",
+ "prelum-refgate",
  "prelum-scene",
  "prelum-svg",
  "prelum-type1",
- "refgate",
 ]
 
 [[package]]
@@ -323,6 +323,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "prelum-refgate"
+version = "0.0.2"
+source = "git+https://github.com/typographia/prelum-refgate.git?rev=847cd34bc63f02e1d399e39ccf4ee649984289fa#847cd34bc63f02e1d399e39ccf4ee649984289fa"
+
+[[package]]
 name = "prelum-scene"
 version = "0.0.1"
 source = "git+https://github.com/typographia/prelum-scene.git?rev=c9cde4960e641adb5e1a85765f27d47691deeeb1#c9cde4960e641adb5e1a85765f27d47691deeeb1"
@@ -383,11 +388,6 @@ checksum = "ed2bf2547551a7053d6fdfafda3f938979645c44812fbfcda098faae3f1a362d"
 dependencies = [
  "bitflags",
 ]
-
-[[package]]
-name = "refgate"
-version = "0.0.1"
-source = "git+https://github.com/typographia/refgate.git?rev=ba7d4adeb6e53781e79109345fb00995149da0ee#ba7d4adeb6e53781e79109345fb00995149da0ee"
 
 [[package]]
 name = "rustc-hash"

@@ -1,7 +1,7 @@
 [package]
 name = "prelum-cli"
 description = "The prelum command line."
-version = "0.0.1"
+version = "0.0.2"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/typographia/prelum-cli"
@@ -34,7 +34,7 @@ prelum-svg = { git = "https://github.com/typographia/prelum-svg.git", rev = "946
 prelum-type1 = { git = "https://github.com/typographia/prelum-type1.git", rev = "27f21b3dd644353069df840a6a47c630c92e1aa6"  }
 
 [dev-dependencies]
-refgate = { git = "https://github.com/typographia/refgate.git", rev = "ba7d4adeb6e53781e79109345fb00995149da0ee"  }
+prelum-refgate = { git = "https://github.com/typographia/prelum-refgate.git", rev = "847cd34bc63f02e1d399e39ccf4ee649984289fa" }
 
 [lints.rust]
 unsafe_code = "forbid"
