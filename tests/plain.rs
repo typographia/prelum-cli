@@ -206,6 +206,29 @@ const DOCUMENTS: &[(&str, &str)] = &[
          alpha office waffle efficient difficult antidisestablishment\\par\n\\bye\n",
     ),
     (
+        // An alignment with a \noalign row.
+        "align",
+        "\\tabskip=1em \\halign{&\\hfil#\\cr a&b\\cr \\noalign{\\vskip 2pt} c&d\\cr}\n\\bye\n",
+    ),
+    (
+        // Its transposed form.
+        "valign",
+        "\\valign{&\\vfil#\\cr a&b\\cr}\n\\bye\n",
+    ),
+    (
+        // An insertion in a vbox.
+        "insert",
+        "\\setbox0=\\vbox{\\insert0{\\vskip 1pt}Y}\\box0\\par\n\\bye\n",
+    ),
+    (
+        // A mark with expanded text, a \vadjust in a paragraph, a \vtop and
+        // a \leaders rule.
+        "markadj",
+        "A\\mark{X}B\\par\nC\\vadjust{\\vskip 2pt}D\\par\n\
+         \\setbox0=\\vtop{\\hbox{a}\\hbox{b}}\\box0\\par\n\
+         \\setbox0=\\hbox to 3em{\\leaders\\hrule height 1pt\\hfil}\\box0\\par\n\\bye\n",
+    ),
+    (
         // \pdfprimitive runs the primitive meaning of a name, whatever it
         // is currently defined to be (pdftex web, line 6872).
         "pdfprimitive",
