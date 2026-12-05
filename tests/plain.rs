@@ -233,6 +233,13 @@ const DOCUMENTS: &[(&str, &str)] = &[
         "\\tabskip=1em\n\\halign{&\\hfil#\\cr a&b\\cr \\noalign{\\vskip 2pt} c&d\\cr}\n\\vskip 3pt\n\\valign{&\\vfil#\\cr a&b\\cr}\n\\bye\n",
     ),
     (
+        // \span/\omit in a \halign, and a two-row \valign with a strut and
+        // stretchable tabskip.
+        "alignspan",
+        "\\tabskip=1em \\halign{&#\\hfil\\cr\\omit\\span\\omit\\hfil x\\hfil\\cr a&b\\cr}\\par\n\
+         \\tabskip=0pt plus 1em \\valign{&\\vfil#\\cr a&b\\cr c&\\vrule height 5pt depth 2pt\\cr}\\par\n\\bye\n",
+    ),
+    (
         // An insertion in a vbox.
         "insert",
         "\\setbox0=\\vbox{\\insert0{\\vskip 1pt}Y}\\box0\\par\n\\bye\n",
