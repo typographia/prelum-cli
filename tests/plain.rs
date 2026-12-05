@@ -206,6 +206,13 @@ const DOCUMENTS: &[(&str, &str)] = &[
          alpha office waffle efficient difficult antidisestablishment\\par\n\\bye\n",
     ),
     (
+        // \pdfprimitive runs the primitive meaning of a name, whatever it
+        // is currently defined to be (pdftex web, line 6872).
+        "pdfprimitive",
+        "\\def\\hskip{macro}\nA\\hskip B\\par\nA\\pdfprimitive\\hskip 1em B\\par\n\
+         \\def\\string{s}\\message{[\\pdfprimitive\\string X]}\\par\n\\bye\n",
+    ),
+    (
         // The hyphen comes from the word's own font; a \tt word must not
         // take the paragraph's \rm hyphen (tex.web:17558).
         "tthyph",
