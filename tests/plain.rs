@@ -224,11 +224,8 @@ fn a_plain_document_sets_the_same_page_as_pdftex() {
 }
 
 /// A display formula with limits: `\sum_{i=1}^n` in display style places
-/// the limits above and below the operator.  The port's placement differs
-/// from pdftex's here (docs/16, A9), so the document is kept out of the gate
-/// until the layout is fixed; the test records what remains.
+/// the limits above and below the operator.
 #[test]
-#[ignore = "display limits differ from pdftex; docs/16 A9"]
 fn a_display_with_limits_sets_the_same_page_as_pdftex() {
     let Some(root) = texlive() else {
         return;
