@@ -270,6 +270,27 @@ const DOCUMENTS: &[(&str, &str)] = &[
         "\\setbox0=\\vbox{\\hbox{A}\\vskip2pt\\hbox{B}\\vskip2pt\\hbox{C}}\n\
          \\setbox2=\\vsplit0 to 10pt\n\\box2\n\\box0\n\\bye\n",
     ),
+    (
+        // e-TeX's saved discards: the page's leading \vskip is kept by
+        // \savingvdiscards and \pagediscards puts it back after the box
+        // (etex.ch:6301).
+        "pagediscards",
+        "\\savingvdiscards=1 \\vskip20pt \\hbox{a}\\pagediscards \\hbox{b}\\par\n\\bye\n",
+    ),
+    (
+        // The same for \vsplit: pruning the remainder's leading skip saves
+        // it for \splitdiscards.
+        "splitdiscards",
+        "\\savingvdiscards=1 \\setbox0=\\vbox{\\vskip3pt\\hbox{a}\\vskip4pt\\hbox{b}}\n\
+         \\setbox2=\\vsplit0 to 10pt \\box2 \\splitdiscards \\hbox{c}\\par\n\\bye\n",
+    ),
+    (
+        // An inner \lastbox takes the paragraph-free box the \vbox holds,
+        // and \box1 puts it back; \global makes the register assignment
+        // survive the vbox's group.
+        "lastbox",
+        "\\setbox0=\\vbox{\\hbox{a}\\global\\setbox1=\\lastbox\\box1}\\box0\\par\n\\bye\n",
+    ),
 ];
 
 /// Compare one document with pdftex, command for command.
@@ -296,6 +317,11 @@ fn compare_document(root: &Path, name: &str, body: &str) {
 
     let port = commands(&dvi);
     let reference = commands(&dir.join("reference.dvi"));
+    assert_same_commands(name, &port, &reference);
+}
+
+/// Compare two command lists, with the diff in the failure message.
+fn assert_same_commands(name: &str, port: &[String], reference: &[String]) {
     assert!(!port.is_empty(), "{name}: the port wrote no page");
     assert_eq!(
         port.len(),
@@ -305,7 +331,7 @@ fn compare_document(root: &Path, name: &str, body: &str) {
         port.len(),
         reference.len()
     );
-    for (at, (got, want)) in port.iter().zip(&reference).enumerate() {
+    for (at, (got, want)) in port.iter().zip(reference).enumerate() {
         assert_eq!(
             got, want,
             "{name}: command {at} differs\nport: {port:#?}\nreference: {reference:#?}"
@@ -340,5 +366,65 @@ fn a_display_with_limits_sets_the_same_page_as_pdftex() {
         &root,
         "math",
         "Inline $x^2+y^2=z^2$ and display $$\\sum_{i=1}^n i = {n(n+1)\\over2}$$\n\\bye\n",
+    );
+}
+
+/// `\lastbox` on the page is refused, and both engines say so: the document
+/// is an error in either.  The DVI they still write has to agree, because
+/// the refusal must leave the page it could not take from alone
+/// (tex.web:20970).
+#[test]
+fn a_refused_page_lastbox_sets_the_same_page_as_pdftex() {
+    let Some(root) = texlive() else {
+        return;
+    };
+    if Command::new("pdftex").arg("--version").output().is_err() {
+        return;
+    }
+    let format = format(&root);
+    let name = "refused-lastbox";
+    let dir = scratch(name);
+    let tex = dir.join("refused.tex");
+    std::fs::write(
+        &tex,
+        "\\setbox0=\\hbox{a}\\hbox{b}\\setbox1=\\lastbox\\box1\\box0\\par\n\\bye\n",
+    )
+    .expect("the document is written");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_prelum"));
+    command
+        .arg(&tex)
+        .args(["-T", "dvi", "--output-directory"])
+        .arg(&dir)
+        .args(["--format"])
+        .arg(&format);
+    command.args(search(INPUTS, &root, "--input-dir"));
+    command.args(search(FONTS, &root, "--font-dir"));
+    let run = command.output().expect("the binary runs");
+    assert_eq!(
+        run.status.code(),
+        Some(1),
+        "the refused \\lastbox is an error: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    let reference = Command::new("pdftex")
+        .current_dir(&dir)
+        .args([
+            "-interaction=batchmode",
+            "-output-format=dvi",
+            "-jobname=reference",
+            "refused.tex",
+        ])
+        .output()
+        .expect("pdftex runs");
+    assert_eq!(
+        reference.status.code(),
+        Some(1),
+        "pdftex diagnoses the same document"
+    );
+    assert_same_commands(
+        name,
+        &commands(&dir.join("refused.dvi")),
+        &commands(&dir.join("reference.dvi")),
     );
 }
