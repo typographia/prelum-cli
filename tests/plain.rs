@@ -163,6 +163,21 @@ const DOCUMENTS: &[(&str, &str)] = &[
         "\\item{A} one\n\\item{B} two\n\\bye\n",
     ),
     (
+        // e-TeX's last-line adjustment: the parfillskip widens so the last
+        // line inherits the previous line's stretch (etex.ch:6220).
+        "lastlinefit",
+        "\\hsize=120pt \\parindent=0pt \\lastlinefit=1000\n\
+         AAA BBB CCC DDD EEE FFF GGG HHH III\\par\n\\bye\n",
+    ),
+    (
+        // Hyphenation across a kerning pair: cmr10 kerns n-t, and the
+        // discretionary at "an-t" must sit before that kern so the break
+        // line has no kern (tex.web:17682).
+        "hyphenkern",
+        "\\hsize=205pt \\parindent=2em\n\
+         alpha tau omega pi omega lambda mu antidisestablishment epsilon\\par\n\\bye\n",
+    ),
+    (
         "vsplit",
         "\\setbox0=\\vbox{\\hbox{A}\\vskip2pt\\hbox{B}\\vskip2pt\\hbox{C}}\n\
          \\setbox2=\\vsplit0 to 10pt\n\\box2\n\\box0\n\\bye\n",
