@@ -76,7 +76,7 @@ fn main() -> ExitCode {
                     match Personality::from_name(name) {
                         Some(found) => personality = found,
                         None => {
-                            eprintln!("prelum: --personality {name} is not pdftex or xetex");
+                            eprintln!("prelum: --personality {name} is not pdftex, xetex or luatex");
                             return ExitCode::from(USAGE);
                         }
                     }
@@ -132,12 +132,20 @@ struct Options {
     encoding_dirs: Vec<PathBuf>,
     /// Draw each glyph as a path instead of embedding a font.
     outlines: bool,
-    /// A dumped format to load before the document, if `--format` said.
+    /// A dumped format to load before the document, if `--format` said or the
+    /// first argument was TeX's `&format` line.
     format: Option<PathBuf>,
+    /// The first input line as TeX echoes it after `**` (open_log_file,
+    /// tex.web:10325-10332).  `None` when the format did not come from an
+    /// `&` argument, because the `**` line is that argument's echo.
+    startup: Option<String>,
     /// Run documents with a Lua interpreter: `\directlua` is defined and
     /// its chunks run.  Off by default, because the name is LuaTeX's alone
     /// and a pdfTeX run must leave it undefined.
     lua: bool,
+    /// A log to replay: its `LUA READ` lines are the machine facts a run
+    /// read, and priming the interpreter with them makes the run repeatable.
+    lua_replay: Option<PathBuf>,
     /// Start as iniTeX does -- every parameter zero and every character
     /// "other" -- instead of in the state plain.tex leaves behind, if `-ini`
     /// said.  Building a format is the reason this exists: latex.ltx tests
@@ -163,13 +171,17 @@ impl Options {
             encoding_dirs: Vec::new(),
             outlines: false,
             lua: false,
+            lua_replay: None,
             format: None,
+            startup: None,
             ini: false,
             target: Target::Svg,
             personality: Personality::PdfTeX,
         };
         let mut at = 0;
         let mut input = None;
+        // The `&name` of TeX's first input line (`&etrip etrip`, tex.web:10138).
+        let mut ampersand: Option<String> = None;
         while at < args.len() {
             let argument = args[at].as_str();
             match argument {
@@ -208,10 +220,13 @@ impl Options {
                 "--personality" => {
                     let name = take(args, &mut at, "--personality")?;
                     options.personality = Personality::from_name(&name)
-                        .ok_or_else(|| format!("--personality {name} is not pdftex or xetex"))?;
+                        .ok_or_else(|| format!("--personality {name} is not pdftex, xetex or luatex"))?;
                 }
                 "--outlines" => options.outlines = true,
                 "--lua" => options.lua = true,
+                "--lua-replay" => {
+                    options.lua_replay = Some(PathBuf::from(take(args, &mut at, "--lua-replay")?));
+                }
                 "-ini" | "--ini" => options.ini = true,
                 "-T" => {
                     let target = take(args, &mut at, "-T")?;
@@ -225,6 +240,30 @@ impl Options {
                 other if other.starts_with('-') => {
                     return Err(format!("unknown option '{other}'"));
                 }
+                other if other.starts_with('&') => {
+                    // TeX's `&format` line: a format name, then the document
+                    // (either after a space or as the next argument).  The
+                    // line is echoed after `**` and the log starts with it.
+                    if ampersand.is_some() {
+                        return Err("more than one &format".to_string());
+                    }
+                    let rest = &other[1..];
+                    let (name, file) = match rest.split_once(char::is_whitespace) {
+                        Some((name, file)) => (name, Some(file.trim())),
+                        None => (rest, None),
+                    };
+                    if name.is_empty() {
+                        return Err("& needs a format name".to_string());
+                    }
+                    ampersand = Some(name.to_string());
+                    options.format = Some(PathBuf::from(format!("{name}.fmt")));
+                    if let Some(file) = file.filter(|f| !f.is_empty()) {
+                        if input.is_some() {
+                            return Err("more than one input file".to_string());
+                        }
+                        input = Some(PathBuf::from(file));
+                    }
+                }
                 other => {
                     if input.is_some() {
                         return Err("more than one input file".to_string());
@@ -235,6 +274,9 @@ impl Options {
             at += 1;
         }
         options.input = input.ok_or("no input file")?;
+        if let Some(name) = ampersand {
+            options.startup = Some(format!("&{name} {}", options.input.display()));
+        }
         Ok(Some(options))
     }
 }
@@ -295,9 +337,27 @@ fn compile(options: &Options) -> u8 {
     if let Some(environment) = std::env::var_os("PRELUM_INPUTS") {
         inputs.extend(std::env::split_paths(&environment));
     }
+    // `\openout` writes into the output directory; a later run reads what a
+    // previous pass wrote there (LaTeX reads its own `.aux` and `.toc`).
+    if let Some(directory) = &options.directory {
+        inputs.insert(0, directory.clone());
+    }
     inputs.extend(tail);
 
-    let mut interpreter = match &options.format {
+    // An `&name` line names the format the way a document names an input, so
+    // the roots that hold the document hold the format too.
+    let format_path = options.format.as_ref().map(|format| {
+        if format.is_absolute() || format.exists() {
+            format.clone()
+        } else {
+            inputs
+                .iter()
+                .map(|dir| dir.join(format))
+                .find(|path| path.exists())
+                .unwrap_or_else(|| format.clone())
+        }
+    });
+    let mut interpreter = match &format_path {
         Some(format) => match load_format(format) {
             Ok(interpreter) if interpreter.personality() == options.personality => interpreter,
             // A format records the personality that wrote it, and the two
@@ -330,14 +390,16 @@ fn compile(options: &Options) -> u8 {
     }));
     // `\directlua` is LuaTeX's, and a pdfTeX run leaves it undefined --
     // `latex.ltx` tells the engines apart by that test.  `--lua` defines it
-    // for a document, never for a format.
     if options.lua {
-        if options.ini {
-            eprintln!("prelum: --lua is for a document, not for a format");
-            return USAGE;
-        }
         #[cfg(feature = "lua")]
-        interpreter.set_lua_source(Box::new(LuaHook(prelum_lua::Lua::with_roots(&inputs))));
+        interpreter.set_lua_source(Box::new(LuaHook {
+        lua: prelum_lua::Lua::with_roots(&inputs),
+        replay: options
+            .lua_replay
+            .as_deref()
+            .map(replay_reads)
+            .unwrap_or_default(),
+    }));
         #[cfg(not(feature = "lua"))]
         {
             eprintln!("prelum: --lua needs a build with the `lua` feature");
@@ -352,7 +414,7 @@ fn compile(options: &Options) -> u8 {
         .clone()
         .unwrap_or_else(|| PathBuf::from("."));
     interpreter.set_file_sink(Box::new(Output { dir: out_dir }));
-    interpreter.push_source(Box::new(BytesSource::new(
+    interpreter.push_source(Box::new(BytesSource::file(
         path.to_string_lossy().into_owned(),
         source,
     )));
@@ -414,7 +476,14 @@ fn compile(options: &Options) -> u8 {
         eprintln!("prelum: {}: {error}", output.display());
         return IO;
     }
-    let _ = std::fs::write(output.with_extension("log"), interpreter.transcript());
+    let _ = std::fs::write(
+        output.with_extension("log"),
+        log_with(
+            &startup_text(options),
+            interpreter.transcript(),
+            scene.direction_problems(),
+        ),
+    );
 
     let mut failed = !interpreter.diagnostics().is_empty();
     for diagnostic in interpreter.diagnostics() {
@@ -455,11 +524,13 @@ impl prelum_dvi::FontTable for DviFonts<'_> {
         let f = self.eqtb.font(font);
         let tfm = f.metrics.as_ref()?;
         Some(prelum_dvi::FontDef {
-            name: f.name.to_vec(),
+            name: f.base_name.to_vec(),
             area: Vec::new(),
             checksum: tfm.checksum(),
             scale: f.size,
             design: tfm.design_size(),
+            letterspace_shift: f.letterspace.map_or(0, |ls| ls.shift),
+            letterspace_delta: f.letterspace.map_or(0, |ls| ls.delta),
         })
     }
 }
@@ -479,7 +550,8 @@ fn write_dvi(options: &Options, input: &Path, interpreter: &Interpreter, stop: S
     let counts = interpreter.page_counts();
     let comment = format!("prelum {}", env!("CARGO_PKG_VERSION"));
     let fonts = DviFonts { eqtb };
-    let bytes = prelum_dvi::write_as(format, pages, &fonts, comment.as_bytes(), counts);
+    let (bytes, problems) =
+        prelum_dvi::write_as_with_problems(format, pages, &fonts, comment.as_bytes(), counts);
 
     let output = output_path(options, input, extension);
     if let Some(parent) = output.parent() {
@@ -494,7 +566,10 @@ fn write_dvi(options: &Options, input: &Path, interpreter: &Interpreter, stop: S
         eprintln!("prelum: {}: {error}", output.display());
         return IO;
     }
-    let _ = std::fs::write(output.with_extension("log"), interpreter.transcript());
+    let _ = std::fs::write(
+        output.with_extension("log"),
+        log_with(&startup_text(options), interpreter.transcript(), problems),
+    );
 
     let mut failed = !interpreter.diagnostics().is_empty();
     for diagnostic in interpreter.diagnostics() {
@@ -512,6 +587,41 @@ fn write_dvi(options: &Options, input: &Path, interpreter: &Interpreter, stop: S
     } else {
         OK
     }
+}
+
+/// The opening of the transcript when the run was started by TeX's `&format`
+/// line: the banner, then the mode line, then the line echoed after `**`
+/// (open_log_file, tex.web:10325-10332).  A `--format` run has no `**` line
+/// because there was no first input line to echo.
+fn startup_text(options: &Options) -> String {
+    let Some(line) = &options.startup else {
+        return String::new();
+    };
+    format!(
+        "This is Prelum, Version {} ({})\nentering extended mode\n**{line}\n",
+        env!("CARGO_PKG_VERSION"),
+        options.personality.name()
+    )
+}
+
+/// The engine's log with the writer's `\endL or \endR problem` report appended
+/// when a list ended with an unmatched direction directive (etex.ch:3979).
+fn log_with(
+    startup: &str,
+    transcript: &str,
+    problems: prelum_box::direction::LrProblems,
+) -> String {
+    let mut log = String::with_capacity(startup.len() + transcript.len());
+    log.push_str(startup);
+    log.push_str(transcript);
+    if let Some(line) = problems.report() {
+        if !log.is_empty() && !log.ends_with('\n') {
+            log.push('\n');
+        }
+        log.push_str(&line);
+        log.push('\n');
+    }
+    log
 }
 
 /// Load a dumped format, or say why it cannot be read.
@@ -544,7 +654,10 @@ fn write_format(options: &Options, input: &Path, interpreter: &Interpreter) -> u
         eprintln!("prelum: {}: {error}", output.display());
         return IO;
     }
-    let _ = std::fs::write(output.with_extension("log"), interpreter.transcript());
+    let _ = std::fs::write(
+        output.with_extension("log"),
+        format!("{}{}", startup_text(options), interpreter.transcript()),
+    );
     for diagnostic in interpreter.diagnostics() {
         print_diagnostic(&diagnostic.kind);
     }
@@ -619,8 +732,9 @@ fn scene_of(interpreter: &Interpreter, inputs: &[PathBuf]) -> Scene {
             },
         );
         fonts.push(Font {
-            name: font.name.clone(),
+            name: font.base_name.clone(),
             size: font.size,
+            shift: font.letterspace.map_or(0, |ls| ls.shift),
         });
     }
     // The DVI page's origin is one inch in from the paper's corner, shifted
@@ -1051,16 +1165,49 @@ impl FileSource for Files {
 
 /// `\directlua`'s interpreter, when the build has one.
 #[cfg(feature = "lua")]
-struct LuaHook(prelum_lua::Lua);
+struct LuaHook {
+    lua: prelum_lua::Lua,
+    /// The machine facts a recorded run read, in the order it read them.
+    replay: Vec<(String, Option<String>)>,
+}
+
+/// The `LUA READ` lines of a recorded run, as the reads they record.
+///
+/// The line is `LUA READ <name>=<value>`, or `LUA READ <name>` for a fact
+/// whose value was absent.  The first `=` separates the two, so a name may
+/// contain `:` (`os.getenv:HOME`) and a value may be anything after it.
+fn replay_reads(path: &std::path::Path) -> Vec<(String, Option<String>)> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|line| line.strip_prefix("LUA READ "))
+        .map(|rest| match rest.split_once('=') {
+            Some((name, value)) => (name.to_string(), Some(value.to_string())),
+            None => (rest.to_string(), None),
+        })
+        .collect()
+}
 
 #[cfg(feature = "lua")]
 impl prelum_expand::LuaSource for LuaHook {
+    fn prime(&mut self, input: &prelum_expand::LuaInput) {
+        // A replay is the host's business: the engine says what it knows (the
+        // token registers), and the host adds the recorded machine facts.
+        let mut reads = input.reads.clone();
+        reads.extend(self.replay.iter().cloned());
+        self.lua.prime(&prelum_lua::Input {
+            toks: input.toks.clone(),
+            reads,
+        });
+    }
+
     fn run(&mut self, code: &[u8]) -> Result<prelum_expand::LuaOutput, String> {
         // A chunk is source text, and Lua's own scanner is UTF-8; the bytes
         // the document wrote are not, in general.
         let code = std::str::from_utf8(code)
             .map_err(|_| "the chunk is not valid UTF-8".to_string())?;
-        let output = self.0.run(code).map_err(|error| error.to_string())?;
+        let output = self.lua.run(code).map_err(|error| error.to_string())?;
         Ok(prelum_expand::LuaOutput {
             chunks: output
                 .chunks
@@ -1068,9 +1215,19 @@ impl prelum_expand::LuaSource for LuaHook {
                 .map(|chunk| prelum_expand::LuaChunk {
                     text: chunk.text,
                     other: chunk.other,
+                    destination: match chunk.destination {
+                        prelum_lua::ChunkDestination::Input => {
+                            prelum_expand::ChunkDestination::Input
+                        }
+                        prelum_lua::ChunkDestination::Transcript => {
+                            prelum_expand::ChunkDestination::Transcript
+                        }
+                    },
                 })
                 .collect(),
             primitives: output.primitives,
+            toks: output.toks,
+            reads: output.reads,
             boxes: output
                 .boxes
                 .into_iter()
@@ -1104,7 +1261,7 @@ fn usage() {
          \x20   -o FILE                 output path (default: JOBNAME.EXT)\n\
          \x20   -T svg|dvi|xdv          what to write: the scene, or the page list\n\
          \x20                           (dvi under pdftex, xdv under xetex)\n\
-         \x20   --personality pdftex|xetex  which engine to be (default pdftex)\n\
+         \x20   --personality pdftex|xetex|luatex  which engine to be (default pdftex)\n\
          \x20   --jobname NAME          the name of the output and the log\n\
          \x20   --output-directory DIR  where they go\n\
          \x20   --font-dir DIR          where NAME.tfm and NAME.pfb live\n\
@@ -1113,10 +1270,11 @@ fn usage() {
          \x20   --encoding-dir DIR      where a map line's .enc files live\n\
          \x20   --outlines              draw each glyph as a path, embed no font\n\
          \x20   --format FILE           load a dumped format first\n\
+         \x20   --lua-replay LOG        replay the machine facts a LOG recorded\n\
          \x20   -ini                    start as iniTeX, to build a format\n\
          \x20   -h, --help              this message\n\
          \n\
-         \x20   prelum tokens [--personality pdftex|xetex] FILE\n\
+         \x20   prelum tokens [--personality pdftex|xetex|luatex] FILE\n\
          \x20                           print the token stream of FILE\n\
          \x20   prelum dvi-diff A B      where two DVI files first disagree"
     );
