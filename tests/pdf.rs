@@ -629,3 +629,77 @@ fn type1_widths_fill_unused_codes_from_tfm_metrics() {
         "B's unused width comes from the TFM, not the Type 1 program"
     );
 }
+
+#[cfg(feature = "pdf")]
+#[test]
+fn missing_character_warnings_do_not_fail_the_process() {
+    let dir = scratch("missing-char");
+    let tex = dir.join("warn.tex");
+    std::fs::write(&tex, "\\tracinglostchars=1\\hbox{Hello}\\end\n")
+        .expect("the document is written");
+    let out = prelum(&[
+        tex.to_str().expect("a path"),
+        "-T",
+        "pdf",
+        "--output-directory",
+        dir.to_str().expect("a path"),
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("Missing character"), "{stderr}");
+    assert!(dir.join("warn.pdf").is_file());
+}
+
+#[cfg(feature = "pdf")]
+#[test]
+fn pdfobj_file_and_stream_objects_reach_the_pdf() {
+    let dir = scratch("pdfobj");
+    std::fs::write(dir.join("empty.bin"), b"").expect("empty fixture");
+    std::fs::write(dir.join("noeol.bin"), b"NOEOL-MARKER").expect("noeol fixture");
+    std::fs::write(dir.join("eol.bin"), b"WITHEOL-MARKER\n").expect("eol fixture");
+    let binary: Vec<u8> = (0..=255u8).cycle().take(10_240).collect();
+    std::fs::write(dir.join("data.bin"), &binary).expect("binary fixture");
+    let tex = dir.join("obj.tex");
+    std::fs::write(
+        &tex,
+        "\\pdfoutput=1\\pdfcompresslevel=0\
+         \\pdfobj file{empty.bin}\
+         \\pdfobj file{noeol.bin}\
+         \\pdfobj file{eol.bin}\
+         \\pdfobj stream file{data.bin}\
+         Hello\\end\n",
+    )
+    .expect("the document is written");
+    let out = prelum(&[
+        tex.to_str().expect("a path"),
+        "-T",
+        "pdf",
+        "--input-dir",
+        dir.to_str().expect("a path"),
+        "--output-directory",
+        dir.to_str().expect("a path"),
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let pdf = std::fs::read(dir.join("obj.pdf")).expect("the PDF is there");
+    let empty = b" 0 obj\nendobj\n";
+    assert!(pdf.windows(empty.len()).any(|window| window == empty));
+    assert!(pdf
+        .windows(b"NOEOL-MARKER\nendobj\n".len())
+        .any(|window| window == b"NOEOL-MARKER\nendobj\n"));
+    assert!(pdf
+        .windows(b"WITHEOL-MARKER\nendobj\n".len())
+        .any(|window| window == b"WITHEOL-MARKER\nendobj\n"));
+    assert!(pdf
+        .windows(binary.len())
+        .any(|window| window == binary.as_slice()));
+}

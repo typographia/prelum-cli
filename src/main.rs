@@ -52,8 +52,18 @@ fn print_diagnostic(kind: &DiagnosticKind) {
         DiagnosticKind::UndefinedControlSequence { name } => {
             eprintln!("! Undefined control sequence: \\{name}");
         }
+        // TeX's `char_warning` prints between `begin_diagnostic` and
+        // `end_diagnostic(false)`: a warning, not an error with `!`.
+        DiagnosticKind::MissingCharacter { .. } => eprintln!("{kind}"),
         other => eprintln!("! {other}"),
     }
+}
+
+fn has_error_diagnostic(interpreter: &Interpreter) -> bool {
+    interpreter
+        .diagnostics()
+        .iter()
+        .any(|diagnostic| !matches!(diagnostic.kind, DiagnosticKind::MissingCharacter { .. }))
 }
 
 fn main() -> ExitCode {
@@ -1124,7 +1134,7 @@ fn finish_run(
         ),
     );
 
-    let mut failed = !interpreter.diagnostics().is_empty();
+    let mut failed = has_error_diagnostic(interpreter);
     for diagnostic in interpreter.diagnostics() {
         print_diagnostic(&diagnostic.kind);
     }
@@ -1201,8 +1211,29 @@ fn write_pdf(
     };
     fonts.attach_tfm_widths(interpreter);
     let mut bytes = Vec::new();
+    let pdf_state = interpreter.expander().eqtb().pdf();
+    let compress = options.pdf.compress
+        && interpreter
+            .expander()
+            .eqtb()
+            .int_par(IntPar::PdfCompressLevel)
+            > 0;
+    let objects: Vec<prelum_pdf::PdfObject> = pdf_state
+        .objects
+        .iter()
+        .map(|(&number, data)| prelum_pdf::PdfObject {
+            number,
+            stream: pdf_state.stream_objects.contains_key(&number),
+            attr: pdf_state
+                .stream_objects
+                .get(&number)
+                .cloned()
+                .unwrap_or_default(),
+            data: data.clone(),
+        })
+        .collect();
     let write_options = prelum_pdf::WriteOptions {
-        compress: options.pdf.compress,
+        compress,
         version: prelum_pdf::PdfVersion {
             major: options.pdf.version.major,
             minor: options.pdf.version.minor,
@@ -1218,7 +1249,9 @@ fn write_pdf(
         annotations: Vec::new(),
         outlines: Vec::new(),
     };
-    if let Err(error) = prelum_pdf::write_with(scene, &fonts, &write_options, &mut bytes) {
+    if let Err(error) =
+        prelum_pdf::write_with_objects(scene, &fonts, &write_options, &objects, &mut bytes)
+    {
         eprintln!("prelum: {error}");
         return TYPESET;
     }
@@ -1243,7 +1276,7 @@ fn write_pdf(
             scene.direction_problems(),
         ),
     );
-    let mut failed = !interpreter.diagnostics().is_empty();
+    let mut failed = has_error_diagnostic(interpreter);
     for diagnostic in interpreter.diagnostics() {
         print_diagnostic(&diagnostic.kind);
     }
@@ -1308,7 +1341,7 @@ fn write_dvi(options: &Options, input: &Path, interpreter: &Interpreter, stop: S
         log_with(&startup_text(options), interpreter.transcript(), problems),
     );
 
-    let mut failed = !interpreter.diagnostics().is_empty();
+    let mut failed = has_error_diagnostic(interpreter);
     for diagnostic in interpreter.diagnostics() {
         print_diagnostic(&diagnostic.kind);
     }
@@ -1398,10 +1431,10 @@ fn write_format(options: &Options, input: &Path, interpreter: &Interpreter) -> u
     for diagnostic in interpreter.diagnostics() {
         print_diagnostic(&diagnostic.kind);
     }
-    if interpreter.diagnostics().is_empty() {
-        OK
-    } else {
+    if has_error_diagnostic(interpreter) {
         TYPESET
+    } else {
+        OK
     }
 }
 
@@ -1496,8 +1529,12 @@ fn scene_of(interpreter: &Interpreter, inputs: &[PathBuf]) -> Scene {
         }
     }
     for page in interpreter.pages() {
-        if let Node::VList(list) = page {
-            scene.push_page_on_coded(list, &fonts, &spaces, paper);
+        match page {
+            Node::VList(list) => scene.push_page_on_coded(list, &fonts, &spaces, paper),
+            Node::HList(block) => {
+                scene.push_hbox_page_on_coded(block, &fonts, &spaces, paper);
+            }
+            _ => {}
         }
     }
     scene
