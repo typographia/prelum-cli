@@ -1196,9 +1196,10 @@ fn write_pdf(
     interpreter: &Interpreter,
     stop: Stop,
 ) -> u8 {
-    let Some(fonts) = Fonts::load(scene, dirs, map, encoding_dirs) else {
+    let Some(mut fonts) = Fonts::load(scene, dirs, map, encoding_dirs) else {
         return IO;
     };
+    fonts.attach_tfm_widths(interpreter);
     let mut bytes = Vec::new();
     let write_options = prelum_pdf::WriteOptions {
         compress: options.pdf.compress,
@@ -1664,6 +1665,10 @@ fn is_opentype(file: &str) -> bool {
 /// names: a Type1 program or an OpenType font.
 struct Fonts {
     fonts: Vec<FontEntry>,
+    /// TFM widths in 1/1000 em for every code, by font name.  The PDF
+    /// writer asks for unused codes in a Type 1 `/Widths` range too.
+    #[cfg_attr(not(feature = "pdf"), allow(dead_code))]
+    widths: HashMap<Vec<u8>, HashMap<u32, f64>>,
 }
 
 /// One program: the TeX name it is known by, and what it parsed to.
@@ -1702,7 +1707,10 @@ impl Fonts {
         map: &prelum_font_tfm::Map,
         encoding_dirs: &[PathBuf],
     ) -> Option<Fonts> {
-        let mut fonts = Fonts { fonts: Vec::new() };
+        let mut fonts = Fonts {
+            fonts: Vec::new(),
+            widths: HashMap::new(),
+        };
         for resolved in resolve(scene, map, encoding_dirs, dirs)? {
             if let Some(vf) = &resolved.virtual_font {
                 fonts.fonts.push(FontEntry {
@@ -1749,6 +1757,32 @@ impl Fonts {
             });
         }
         Some(fonts)
+    }
+
+    /// Remember the TFM width of every code the engine set each font
+    /// from, so `/Widths` covers codes the page did not draw.
+    #[cfg(feature = "pdf")]
+    fn attach_tfm_widths(&mut self, interpreter: &Interpreter) {
+        let eqtb = interpreter.expander().eqtb();
+        for index in 0..eqtb.font_count() {
+            let font = eqtb.font(u16::try_from(index).unwrap_or(0));
+            let Some(metrics) = &font.metrics else {
+                continue;
+            };
+            if metrics.tfm().is_none() || font.size <= 0 {
+                continue;
+            }
+            let mut widths = HashMap::new();
+            for code in 0..=255u16 {
+                if let Some(info) = metrics.metrics().char_info(code) {
+                    widths.insert(
+                        u32::from(code),
+                        f64::from(info.width) * 1000.0 / f64::from(font.size),
+                    );
+                }
+            }
+            self.widths.insert(font.base_name.to_vec(), widths);
+        }
     }
 
     /// The first virtual font the scene names, if any.
@@ -1880,6 +1914,12 @@ impl prelum_pdf::Fonts for Fonts {
             data,
             encoding: Some(type1.encoding()),
         })
+    }
+
+    fn type1_width(&self, font: &Font, code: u32) -> Option<f64> {
+        self.widths
+            .get(font.name.as_ref())
+            .and_then(|widths| widths.get(&code).copied())
     }
 
     fn open_type_program(&self, font: &Font) -> Option<prelum_pdf::OpenTypeProgram<'_>> {

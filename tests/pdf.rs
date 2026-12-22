@@ -77,7 +77,8 @@ fn a_rule_document_becomes_a_pdf() {
     assert!(has(&text, "/Count 1"));
     assert!(has(&text, "/Type /Page /Parent"));
     assert!(has(&text, "/Contents"));
-    assert!(text.contains("1 0 0 -1 0 "));
+    assert!(!text.contains("1 0 0 -1 0 "));
+    assert!(text.contains(" re"));
     assert!(dir.join("page.log").exists());
 
     let copied = dir.join("copy.tex");
@@ -416,7 +417,7 @@ fn pdf_compression_version_and_metadata_flags_are_wired() {
         "the uncompressed PDF has no Flate streams"
     );
     assert!(
-        off_text.contains("1 0 0 -1 0 "),
+        off_text.contains(" re"),
         "the content stream is readable when uncompressed"
     );
 
@@ -583,4 +584,48 @@ fn non_ascii_metadata_is_encoded_as_utf16be() {
     assert!(has(&text, "/Title <FEFF00430061006600E900204E2D6587>"));
     assert!(has(&text, "/Author <FEFF00D30072006E>"));
     assert!(has(&text, "/Lang (fr-FR)"));
+}
+
+#[cfg(feature = "pdf")]
+#[test]
+fn type1_widths_fill_unused_codes_from_tfm_metrics() {
+    let root = PathBuf::from("/usr/share/texlive/texmf-dist");
+    let tfm_dir = root.join("fonts/tfm/public/cm");
+    let type1_dir = root.join("fonts/type1/public/amsfonts/cm");
+    if !tfm_dir.join("cmr10.tfm").exists() || !type1_dir.join("cmr10.pfb").exists() {
+        return;
+    }
+    let dir = scratch("widths");
+    let tex = dir.join("widths.tex");
+    std::fs::write(
+        &tex,
+        "\\hsize=200pt \\vsize=100pt \\font\\rm=cmr10 \\rm AC\\par\\end\n",
+    )
+    .expect("the document is written");
+    let out = prelum(&[
+        tex.to_str().expect("a path"),
+        "-T",
+        "pdf",
+        "--pdf-compress=off",
+        "--font-dir",
+        tfm_dir.to_str().expect("a path"),
+        "--font-dir",
+        type1_dir.to_str().expect("a path"),
+        "--output-directory",
+        dir.to_str().expect("a path"),
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let pdf = std::fs::read(dir.join("widths.pdf")).expect("the PDF is there");
+    let text = String::from_utf8_lossy(&pdf);
+    assert!(has(&text, "/FirstChar 65"), "only A and C are drawn");
+    assert!(has(&text, "/LastChar 67"), "the range ends at C");
+    assert!(
+        has(&text, "/Widths [750 708.3 722.2]"),
+        "B's unused width comes from the TFM, not the Type 1 program"
+    );
 }
