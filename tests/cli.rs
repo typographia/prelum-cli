@@ -249,6 +249,35 @@ fn a_document_writes_its_own_file() {
 }
 
 #[test]
+fn a_document_creates_a_subdirectory_for_openout() {
+    let Some(fonts) = fonts() else { return };
+    let dir = scratch("openout-nested");
+    let tex = dir.join("hello.tex");
+    let source = [
+        DOCUMENT,
+        r" \immediate\openout0=sub/notes \immediate\write0{one}\closeout0",
+    ]
+    .concat();
+    std::fs::write(&tex, source).expect("the document is written");
+
+    let out = prelum(&[
+        tex.to_str().expect("a path"),
+        "--font-dir",
+        fonts.to_str().expect("a path"),
+        "--output-directory",
+        dir.to_str().expect("a path"),
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let notes = std::fs::read_to_string(dir.join("sub/notes.tex")).expect("the stream's file");
+    assert_eq!(notes, "one\n");
+}
+
+#[test]
 fn a_dvi_compares_with_itself() {
     let Some(fonts) = fonts() else { return };
     let dir = scratch("dvi-diff");

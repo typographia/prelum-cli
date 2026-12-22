@@ -2044,7 +2044,13 @@ impl prelum_expand::FileSink for Output {
         if !self.dir.as_os_str().is_empty() && std::fs::create_dir_all(&self.dir).is_err() {
             return false;
         }
-        std::fs::write(self.dir.join(name), text).is_ok()
+        let path = self.dir.join(name);
+        if let Some(parent) = path.parent() {
+            if std::fs::create_dir_all(parent).is_err() {
+                return false;
+            }
+        }
+        std::fs::write(path, text).is_ok()
     }
 }
 
