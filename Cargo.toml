@@ -19,6 +19,8 @@ dvisvgm-paths = ["prelum-svg/dvisvgm-paths"]
 # only and a wasm build leaves it off.  Without it the primitive still
 # exists and reports that there is no Lua.
 lua = ["dep:prelum-lua", "prelum-lua/lua"]
+# `-T pdf`: the native PDF writer.
+pdf = ["dep:prelum-pdf"]
 
 [dependencies]
 prelum-box = { git = "https://github.com/typographia/prelum-box.git", rev = "4c487d3239d44fda5defc4669be08b6936873c40"  }
@@ -29,6 +31,7 @@ prelum-font-otf = { git = "https://github.com/typographia/prelum-font-otf.git", 
 prelum-format = { git = "https://github.com/typographia/prelum-format.git", rev = "6d84b21317a80f31668a42e21e0a372be56d612e"  }
 prelum-input = { git = "https://github.com/typographia/prelum-input.git", rev = "59f74734629216738791919415d5d769e51e8777"  }
 prelum-lua = { git = "https://github.com/typographia/prelum-lua.git", rev = "b3a96be34496f2189eb7c2b998c120034989df6f", optional = true  }
+prelum-pdf = { path = "../prelum-pdf", optional = true }
 prelum-scene = { git = "https://github.com/typographia/prelum-scene.git", rev = "4d790b0ca9d347d2873ddfe16946ddac5d06e487"  }
 prelum-svg = { git = "https://github.com/typographia/prelum-svg.git", rev = "fa885feb435bc5c19c20d0356dac00abc2b403e5"  }
 prelum-type1 = { git = "https://github.com/typographia/prelum-type1.git", rev = "90ec38587701cad68bae7910882840913bda1d99"  }

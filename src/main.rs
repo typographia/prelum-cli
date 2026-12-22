@@ -7,8 +7,9 @@
 //!
 //! Fonts are found by name: `NAME.tfm` for the metrics and `NAME.pfb` for the
 //! shapes, in every `--font-dir`, then in `$PRELUM_FONTS`, then next to the
-//! document.  There is no font map file yet and no cache: the name a TFM has
-//! is the name the font program has.
+//! document.  There is no font map file yet and no font cache: the name a TFM
+//! has is the name the font program has.  Fixed-point report artifacts can be
+//! persisted through `--store-dir` (see `store`).
 //!
 //! `\input` and `\openin` search `--input-dir`, then `$PRELUM_INPUTS`, then
 //! the document's own directory.  The two searches are separate because a
@@ -17,17 +18,23 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use prelum_box::Node;
-use prelum_expand::eqtb::DimenPar;
+use prelum_expand::eqtb::{DimenPar, IntPar};
 use prelum_expand::{DiagnosticKind, FileSource, FontSource, Interpreter, Stop};
 use prelum_font_otf::Font as OpenType;
-use prelum_input::{BytesSource, Catcode, CatcodeTable, Lexer, Personality, Token};
+use prelum_input::{
+    run_to_fixed_point_memo, BytesSource, Catcode, CatcodeTable, Digest, DocumentMemo,
+    DocumentState, KeyBuilder, Lexer, Personality, RoundStop, Sha256, Token,
+};
 use prelum_scene::{CodeSpace, Font, FontId, Scene};
 use prelum_type1::{Library, Path as GlyphPath};
+
+#[allow(dead_code)]
+mod store;
 
 /// Exit codes, as `docs/07-spec.md` 10.1 gives them.
 const OK: u8 = 0;
@@ -155,6 +162,60 @@ struct Options {
     target: Target,
     /// Which engine to be: `pdftex` (the default) or `xetex`.
     personality: Personality,
+    /// Controls for the PDF writer; ignored by the SVG and DVI targets.
+    pdf: PdfOptions,
+    /// The pass budget for the fixed-point mode, if `--fixed-point` said.
+    fixed_point: Option<usize>,
+    /// A directory for persistent content-addressed report artifacts.
+    store_dir: Option<PathBuf>,
+}
+
+/// PDF writer controls, matching `prelum_pdf::WriteOptions`.
+struct PdfOptions {
+    /// Compress generated streams with deterministic FlateDecode.
+    compress: bool,
+    /// The PDF version in the header.
+    version: PdfVersion,
+    /// The `/Info` document title.
+    title: Option<String>,
+    /// The `/Info` document author.
+    author: Option<String>,
+    /// The `/Info` document subject.
+    subject: Option<String>,
+    /// The `/Info` document keywords.
+    keywords: Option<String>,
+    /// The `/Info` document creator.
+    creator: Option<String>,
+    /// The catalog `/Lang` language tag.
+    language: Option<String>,
+}
+
+impl Default for PdfOptions {
+    fn default() -> Self {
+        PdfOptions {
+            compress: true,
+            version: PdfVersion::default(),
+            title: None,
+            author: None,
+            subject: None,
+            keywords: None,
+            creator: None,
+            language: None,
+        }
+    }
+}
+
+/// The PDF header version the CLI accepts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PdfVersion {
+    major: u8,
+    minor: u8,
+}
+
+impl Default for PdfVersion {
+    fn default() -> Self {
+        PdfVersion { major: 1, minor: 7 }
+    }
 }
 
 impl Options {
@@ -177,6 +238,9 @@ impl Options {
             ini: false,
             target: Target::Svg,
             personality: Personality::PdfTeX,
+            pdf: PdfOptions::default(),
+            fixed_point: None,
+            store_dir: None,
         };
         let mut at = 0;
         let mut input = None;
@@ -223,6 +287,66 @@ impl Options {
                         .ok_or_else(|| format!("--personality {name} is not pdftex, xetex or luatex"))?;
                 }
                 "--outlines" => options.outlines = true,
+                other if is_option(other, "--fixed-point") => {
+                    let value = required_value(args, &mut at, other, "--fixed-point")?;
+                    let passes: usize = value
+                        .parse()
+                        .map_err(|_| format!("--fixed-point {value} is not a positive integer"))?;
+                    if passes == 0 {
+                        return Err("--fixed-point needs a positive pass budget".to_string());
+                    }
+                    options.fixed_point = Some(passes);
+                }
+                other if is_option(other, "--store-dir") => {
+                    let value = required_value(args, &mut at, other, "--store-dir")?;
+                    options.store_dir = Some(PathBuf::from(value));
+                }
+                other if is_option(other, "--pdf-compress") => {
+                    let value = required_value(args, &mut at, other, "--pdf-compress")?;
+                    options.pdf.compress = match value.as_str() {
+                        "on" => true,
+                        "off" => false,
+                        other => {
+                            return Err(format!("--pdf-compress {other} is not on or off"));
+                        }
+                    };
+                }
+                "--no-compress-pdf" => options.pdf.compress = false,
+                other if is_option(other, "--pdf-version") => {
+                    let value = required_value(args, &mut at, other, "--pdf-version")?;
+                    options.pdf.version = match value.as_str() {
+                        "1.4" => PdfVersion { major: 1, minor: 4 },
+                        "1.7" => PdfVersion { major: 1, minor: 7 },
+                        "2.0" => PdfVersion { major: 2, minor: 0 },
+                        other => {
+                            return Err(format!("--pdf-version {other} is not 1.4, 1.7 or 2.0"));
+                        }
+                    };
+                }
+                other if is_option(other, "--pdf-title") => {
+                    options.pdf.title = Some(required_value(args, &mut at, other, "--pdf-title")?);
+                }
+                other if is_option(other, "--pdf-author") => {
+                    options.pdf.author =
+                        Some(required_value(args, &mut at, other, "--pdf-author")?);
+                }
+                other if is_option(other, "--pdf-subject") => {
+                    options.pdf.subject =
+                        Some(required_value(args, &mut at, other, "--pdf-subject")?);
+                }
+                other if is_option(other, "--pdf-keywords") => {
+                    options.pdf.keywords =
+                        Some(required_value(args, &mut at, other, "--pdf-keywords")?);
+                }
+                other if is_option(other, "--pdf-creator") => {
+                    options.pdf.creator =
+                        Some(required_value(args, &mut at, other, "--pdf-creator")?);
+                }
+                other if is_option(other, "--pdf-language") => {
+                    let value = required_value(args, &mut at, other, "--pdf-language")?;
+                    validate_language(&value)?;
+                    options.pdf.language = Some(value);
+                }
                 "--lua" => options.lua = true,
                 "--lua-replay" => {
                     options.lua_replay = Some(PathBuf::from(take(args, &mut at, "--lua-replay")?));
@@ -234,8 +358,15 @@ impl Options {
                         "svg" => Target::Svg,
                         "dvi" => Target::Dvi,
                         "xdv" => Target::Xdv,
+                        "pdf" => Target::Pdf,
                         other => return Err(format!("-T {other} is not a target")),
                     };
+                }
+                "-" => {
+                    if input.is_some() {
+                        return Err("more than one input file".to_string());
+                    }
+                    input = Some(PathBuf::from("-"));
                 }
                 other if other.starts_with('-') => {
                     return Err(format!("unknown option '{other}'"));
@@ -289,6 +420,58 @@ fn take(args: &[String], at: &mut usize, option: &str) -> Result<String, String>
         .ok_or_else(|| format!("{option} needs a value"))
 }
 
+/// Whether `argument` is `option` or its `option=value` form.
+fn is_option(argument: &str, option: &str) -> bool {
+    argument == option
+        || argument
+            .strip_prefix(option)
+            .is_some_and(|rest| rest.starts_with('='))
+}
+
+/// The value of `option`, written either as `option value` or `option=value`.
+fn option_value(
+    args: &[String],
+    at: &mut usize,
+    argument: &str,
+    option: &str,
+) -> Result<String, String> {
+    if argument == option {
+        return take(args, at, option);
+    }
+    argument
+        .strip_prefix(option)
+        .and_then(|rest| rest.strip_prefix('='))
+        .map(str::to_string)
+        .ok_or_else(|| format!("unknown option '{argument}'"))
+}
+
+/// A non-empty value for an option.
+fn required_value(
+    args: &[String],
+    at: &mut usize,
+    argument: &str,
+    option: &str,
+) -> Result<String, String> {
+    let value = option_value(args, at, argument, option)?;
+    if value.is_empty() {
+        Err(format!("{option} needs a non-empty value"))
+    } else {
+        Ok(value)
+    }
+}
+
+/// Check a BCP 47-shaped language tag before handing it to the PDF catalog.
+fn validate_language(tag: &str) -> Result<(), String> {
+    let valid = tag.split('-').all(|part| {
+        !part.is_empty() && part.len() <= 8 && part.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    });
+    if valid {
+        Ok(())
+    } else {
+        Err(format!("--pdf-language {tag} is not a language tag"))
+    }
+}
+
 /// Typeset, write the SVG and the log, and say how it went.
 fn compile(options: &Options) -> u8 {
     // A personality and a target have to agree on the DVI family.  XDV is the
@@ -308,13 +491,25 @@ fn compile(options: &Options) -> u8 {
         }
         _ => {}
     }
-    let path = source_path(&options.input);
-    let source = match std::fs::read(&path) {
-        Ok(source) => source,
-        Err(error) => {
-            eprintln!("prelum: {}: {error}", path.display());
+    // Standard input is read once and buffered, so a fixed-point run can feed
+    // the same source to every pass.
+    let (path, source) = if options.input == Path::new("-") {
+        let mut source = Vec::new();
+        if let Err(error) = std::io::stdin().read_to_end(&mut source) {
+            eprintln!("prelum: <stdin>: {error}");
             return IO;
         }
+        (PathBuf::from("<stdin>"), source)
+    } else {
+        let path = source_path(&options.input);
+        let source = match std::fs::read(&path) {
+            Ok(source) => source,
+            Err(error) => {
+                eprintln!("prelum: {}: {error}", path.display());
+                return IO;
+            }
+        };
+        (path, source)
     };
 
     // The document's own directory comes before the search paths, so a
@@ -357,85 +552,525 @@ fn compile(options: &Options) -> u8 {
                 .unwrap_or_else(|| format.clone())
         }
     });
-    let mut interpreter = match &format_path {
-        Some(format) => match load_format(format) {
-            Ok(interpreter) if interpreter.personality() == options.personality => interpreter,
-            // A format records the personality that wrote it, and the two
-            // are not interchangeable: the primitive table differs, so a
-            // pdftex image read by xetex would bind the wrong meanings
-            // (docs/08 F10).
-            Ok(interpreter) => {
-                eprintln!(
-                    "prelum: {} was written by the {} personality, not {}",
-                    format.display(),
-                    interpreter.personality().name(),
-                    options.personality.name()
-                );
-                return USAGE;
-            }
-            Err(code) => return code,
-        },
-        // iniTeX fills the tables and nothing else: every parameter is zero
-        // and every character is "other", which is the state latex.ltx tests
-        // for before it trusts the engine (latex.ltx:98).
-        None if options.ini => Interpreter::with_personality(
-            options.personality,
-            CatcodeTable::initex(),
-        ),
-        None => Interpreter::plain_with_personality(options.personality, CatcodeTable::plain()),
-    };
-    interpreter.set_font_source(Box::new(Files { dirs: dirs.clone() }));
-    interpreter.set_file_source(Box::new(Files {
-        dirs: inputs.clone(),
-    }));
-    // `\directlua` is LuaTeX's, and a pdfTeX run leaves it undefined --
-    // `latex.ltx` tells the engines apart by that test.  `--lua` defines it
-    if options.lua {
-        #[cfg(feature = "lua")]
-        interpreter.set_lua_source(Box::new(LuaHook {
-        lua: prelum_lua::Lua::with_roots(&inputs),
-        replay: options
-            .lua_replay
-            .as_deref()
-            .map(replay_reads)
-            .unwrap_or_default(),
-    }));
-        #[cfg(not(feature = "lua"))]
-        {
-            eprintln!("prelum: --lua needs a build with the `lua` feature");
-            return IO;
-        }
-    }
-    interpreter.set_jobname(&job_name(options, &path));
     // `\openout` writes where the output goes, so a document that writes its
     // own `.aux` does not scatter files next to the sources.
     let out_dir = options
         .directory
         .clone()
         .unwrap_or_else(|| PathBuf::from("."));
-    interpreter.set_file_sink(Box::new(Output { dir: out_dir }));
-    interpreter.push_source(Box::new(BytesSource::file(
-        path.to_string_lossy().into_owned(),
-        source,
-    )));
-    let stop = interpreter.run();
+    let run = RunContext {
+        options,
+        path: &path,
+        source: &source,
+        dirs: &dirs,
+        inputs: &inputs,
+        format_path: format_path.as_deref(),
+        out_dir: &out_dir,
+    };
+    match options.fixed_point {
+        None => match run.run_pass() {
+            Ok(pass) => finish_run(options, &path, &dirs, &inputs, &pass.interpreter, pass.stop),
+            Err(code) => code,
+        },
+        Some(budget) => compile_fixed_point(&run, budget),
+    }
+}
 
+/// One fresh engine and its source, ready for each document pass.
+struct RunContext<'a> {
+    options: &'a Options,
+    path: &'a Path,
+    source: &'a [u8],
+    dirs: &'a [PathBuf],
+    inputs: &'a [PathBuf],
+    format_path: Option<&'a Path>,
+    out_dir: &'a Path,
+}
+
+/// What one pass produced.
+struct PassResult {
+    interpreter: Interpreter,
+    stop: Stop,
+}
+
+impl RunContext<'_> {
+    /// Build a fresh interpreter for one pass, as TeX builds its tables from
+    /// the format or from plain before reading the document.
+    fn build_interpreter(
+        &self,
+        sink: Box<dyn prelum_expand::FileSink>,
+    ) -> Result<Interpreter, u8> {
+        let mut interpreter = match self.format_path {
+            Some(format) => match load_format(format) {
+                Ok(interpreter) if interpreter.personality() == self.options.personality => {
+                    interpreter
+                }
+                // A format records the personality that wrote it, and the two
+                // are not interchangeable: the primitive table differs, so a
+                // pdftex image read by xetex would bind the wrong meanings
+                // (docs/08 F10).
+                Ok(interpreter) => {
+                    eprintln!(
+                        "prelum: {} was written by the {} personality, not {}",
+                        format.display(),
+                        interpreter.personality().name(),
+                        self.options.personality.name()
+                    );
+                    return Err(USAGE);
+                }
+                Err(code) => return Err(code),
+            },
+            // iniTeX fills the tables and nothing else: every parameter is zero
+            // and every character is "other", which is the state latex.ltx tests
+            // for before it trusts the engine (latex.ltx:98).
+            None if self.options.ini => Interpreter::with_personality(
+                self.options.personality,
+                CatcodeTable::initex(),
+            ),
+            None => {
+                Interpreter::plain_with_personality(self.options.personality, CatcodeTable::plain())
+            }
+        };
+        interpreter.set_font_source(Box::new(Files {
+            dirs: self.dirs.to_vec(),
+        }));
+        interpreter.set_file_source(Box::new(Files {
+            dirs: self.inputs.to_vec(),
+        }));
+        // `\directlua` is LuaTeX's, and a pdfTeX run leaves it undefined --
+        // `latex.ltx` tells the engines apart by that test.  `--lua` defines it
+        if self.options.lua {
+            #[cfg(feature = "lua")]
+            interpreter.set_lua_source(Box::new(LuaHook::new(
+                self.inputs,
+                self.options
+                    .lua_replay
+                    .as_deref()
+                    .map(replay_reads)
+                    .unwrap_or_default(),
+            )));
+            #[cfg(not(feature = "lua"))]
+            {
+                eprintln!("prelum: --lua needs a build with the `lua` feature");
+                return Err(IO);
+            }
+        }
+        interpreter.set_jobname(&job_name(self.options, self.path));
+        interpreter.set_file_sink(sink);
+        Ok(interpreter)
+    }
+
+    /// Run one complete pass of the document.
+    fn run_pass(&self) -> Result<PassResult, u8> {
+        let mut interpreter = self.build_interpreter(Box::new(Output {
+            dir: self.out_dir.to_path_buf(),
+        }))?;
+        interpreter.push_source(Box::new(BytesSource::file(
+            self.path.to_string_lossy().into_owned(),
+            self.source.to_vec(),
+        )));
+        let stop = interpreter.run();
+        Ok(PassResult { interpreter, stop })
+    }
+}
+
+/// How many entries `collect_document_state` keeps, and the files a later pass
+/// reads back.  The four LaTeX reports are always here; the rest are the
+/// common list-of-figures/tables/index/hyperref companions.
+const AUXILIARY_EXTENSIONS: &[&str] = &[
+    "aux", "toc", "bbl", "idx", "lof", "lot", "out", "nav", "snm", "bcf", "glo", "gls",
+];
+
+/// Whether `name` is a report file a later TeX pass may read back.
+fn is_auxiliary(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            AUXILIARY_EXTENSIONS
+                .iter()
+                .any(|candidate| extension.eq_ignore_ascii_case(candidate))
+        })
+}
+
+/// Read the report files currently in `dir` into a deterministic state.
+///
+/// Names are UTF-8 and sorted, and each file is read as bytes.  A missing
+/// directory is an empty state, so a first run in a new output directory
+/// starts from nothing.
+fn collect_document_state(dir: &Path) -> Result<DocumentState, std::io::Error> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(DocumentState::new());
+        }
+        Err(error) => return Err(error),
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if is_auxiliary(&name) {
+            names.push(name);
+        }
+    }
+    names.sort();
+    let mut state = DocumentState::new();
+    for name in names {
+        match std::fs::read(dir.join(&name)) {
+            Ok(bytes) => state.set(name, bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(state)
+}
+
+/// Make `dir`'s report files match `state`, touching only files whose bytes
+/// differ.  This keeps a memo hit's logical final state on disk.
+fn materialize_document_state(dir: &Path, state: &DocumentState) -> Result<(), std::io::Error> {
+    if state.is_empty() {
+        return Ok(());
+    }
+    if !dir.as_os_str().is_empty() {
+        std::fs::create_dir_all(dir)?;
+    }
+    for (name, bytes) in state.files() {
+        let path = dir.join(name);
+        if std::fs::read(&path).ok().as_deref() == Some(bytes) {
+            continue;
+        }
+        std::fs::write(&path, bytes)?;
+    }
+    Ok(())
+}
+
+/// The word for a pass count on the stderr report.
+fn passes_word(passes: usize) -> &'static str {
+    if passes == 1 {
+        "pass"
+    } else {
+        "passes"
+    }
+}
+
+/// The name of a target in a cache key.
+fn target_name(target: Target) -> &'static str {
+    match target {
+        Target::Svg => "svg",
+        Target::Dvi => "dvi",
+        Target::Xdv => "xdv",
+        Target::Pdf => "pdf",
+    }
+}
+
+/// Add an optional string to a cache key without confusing `None` and `Some("")`.
+fn key_opt_str(builder: &mut KeyBuilder, tag: &str, value: Option<&str>) {
+    builder.bool(tag, value.is_some());
+    if let Some(value) = value {
+        builder.str(tag, value);
+    }
+}
+
+/// Add an optional path to a cache key.
+fn key_opt_path(builder: &mut KeyBuilder, tag: &str, path: Option<&Path>) {
+    builder.bool(tag, path.is_some());
+    if let Some(path) = path {
+        builder.str(tag, &path.to_string_lossy());
+    }
+}
+
+/// Add an ordered path list to a cache key.
+fn key_paths(builder: &mut KeyBuilder, tag: &str, paths: &[PathBuf]) {
+    builder.u64(tag, paths.len() as u64);
+    for path in paths {
+        builder.str("path", &path.to_string_lossy());
+    }
+}
+
+/// Digest the names and bytes of a path list; missing files are recorded.
+fn file_list_digest(paths: &[PathBuf]) -> Digest {
+    let mut hasher = Sha256::new();
+    hasher.update(&(paths.len() as u64).to_le_bytes());
+    for path in paths {
+        let name = path.to_string_lossy();
+        hasher.update(&(name.len() as u64).to_le_bytes());
+        hasher.update(name.as_bytes());
+        match std::fs::read(path) {
+            Ok(bytes) => {
+                hasher.update(&[1]);
+                hasher.update(&(bytes.len() as u64).to_le_bytes());
+                hasher.update(&bytes);
+            }
+            Err(_) => hasher.update(&[0]),
+        }
+    }
+    hasher.finish()
+}
+
+/// Digest an optional file's name and bytes; missing files are recorded.
+fn optional_file_digest(path: Option<&Path>) -> Digest {
+    let mut hasher = Sha256::new();
+    let Some(path) = path else {
+        hasher.update(&[0]);
+        return hasher.finish();
+    };
+    let name = path.to_string_lossy();
+    hasher.update(&[1]);
+    hasher.update(&(name.len() as u64).to_le_bytes());
+    hasher.update(name.as_bytes());
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            hasher.update(&[1]);
+            hasher.update(&(bytes.len() as u64).to_le_bytes());
+            hasher.update(&bytes);
+        }
+        Err(_) => hasher.update(&[0]),
+    }
+    hasher.finish()
+}
+
+/// The semantic CLI options that affect a persistent artifact key.
+fn artifact_options_digest(run: &RunContext<'_>) -> Digest {
+    let options = run.options;
+    let mut builder = KeyBuilder::new("prelum.cli.options.v1");
+    builder.str("input", &run.path.to_string_lossy());
+    key_opt_str(&mut builder, "jobname", options.jobname.as_deref());
+    builder.str("target", target_name(options.target));
+    builder.bool("ini", options.ini);
+    builder.bool("lua", options.lua);
+    builder.bool("outlines", options.outlines);
+    key_opt_path(&mut builder, "format", run.format_path);
+    key_paths(&mut builder, "font_dirs", &options.font_dirs);
+    key_paths(&mut builder, "input_dirs", &options.input_dirs);
+    key_paths(&mut builder, "map_files", &options.map_files);
+    key_paths(&mut builder, "encoding_dirs", &options.encoding_dirs);
+    key_opt_path(&mut builder, "lua_replay", options.lua_replay.as_deref());
+    builder.bool("pdf_compress", options.pdf.compress);
+    builder.u64("pdf_version_major", u64::from(options.pdf.version.major));
+    builder.u64("pdf_version_minor", u64::from(options.pdf.version.minor));
+    key_opt_str(&mut builder, "pdf_title", options.pdf.title.as_deref());
+    key_opt_str(&mut builder, "pdf_author", options.pdf.author.as_deref());
+    key_opt_str(&mut builder, "pdf_subject", options.pdf.subject.as_deref());
+    key_opt_str(&mut builder, "pdf_keywords", options.pdf.keywords.as_deref());
+    key_opt_str(&mut builder, "pdf_creator", options.pdf.creator.as_deref());
+    key_opt_str(&mut builder, "pdf_language", options.pdf.language.as_deref());
+    builder.u64("fixed_point", options.fixed_point.unwrap_or(0) as u64);
+    builder.finish()
+}
+
+/// The host date that enters artifact keys; `SOURCE_DATE_EPOCH` or zero.
+fn host_date() -> i64 {
+    std::env::var("SOURCE_DATE_EPOCH")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0)
+}
+
+/// The host machine identity that enters artifact keys.
+fn host_machine() -> String {
+    std::env::var("PRELUM_MACHINE").unwrap_or_else(|_| {
+        format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
+    })
+}
+
+/// Run the fixed-point mode: repeat the document up to `budget` passes and
+/// stop when the digest of its written report files stops changing.
+fn compile_fixed_point(run: &RunContext<'_>, budget: usize) -> u8 {
+    let mut store = match &run.options.store_dir {
+        Some(dir) => match store::KeyedStore::open_unbounded(dir) {
+            Ok(store) => Some(store),
+            Err(error) => {
+                eprintln!("prelum: {}: {error}", dir.display());
+                return IO;
+            }
+        },
+        None => None,
+    };
+    let disk_state = match collect_document_state(run.out_dir) {
+        Ok(state) => state,
+        Err(error) => {
+            eprintln!("prelum: {}: {error}", run.out_dir.display());
+            return IO;
+        }
+    };
+    let format_version = u64::from(prelum_format::VERSION).to_le_bytes();
+    let source_digest = Digest::of(run.source);
+    let format_digest = optional_file_digest(run.format_path);
+    let map_digest = file_list_digest(&run.options.map_files);
+    let replay_digest = optional_file_digest(run.options.lua_replay.as_deref());
+    let context = store::KeyContext::new(
+        prelum_format::engine_hash(),
+        run.options.personality,
+        artifact_options_digest(run),
+        host_date(),
+        host_machine(),
+    );
+    let report_key = context.key(
+        store::REPORT_ARTIFACT_DOMAIN,
+        &[
+            ("format_version", format_version.as_slice()),
+            ("source", source_digest.as_bytes().as_slice()),
+            ("initial_reports", disk_state.digest().as_bytes().as_slice()),
+            ("format", format_digest.as_bytes().as_slice()),
+            ("maps", map_digest.as_bytes().as_slice()),
+            ("replay", replay_digest.as_bytes().as_slice()),
+        ],
+    );
+    let cached = store
+        .as_ref()
+        .and_then(|store| store::load_document_state(store, report_key));
+    let initial = match cached {
+        Some(cached) => {
+            if let Err(error) = materialize_document_state(run.out_dir, &cached) {
+                eprintln!("prelum: {}: {error}", run.out_dir.display());
+                return IO;
+            }
+            cached
+        }
+        None => disk_state,
+    };
+    let mut memo = DocumentMemo::new(budget);
+    let mut results: HashMap<Digest, PassResult> = HashMap::new();
+    let mut failure: Option<u8> = None;
+    let (state, round) = run_to_fixed_point_memo(initial, budget, &mut memo, |previous| {
+        if failure.is_some() {
+            return previous.clone();
+        }
+        match run.run_pass() {
+            Ok(pass) => {
+                if pass.stop == Stop::EndOfInput {
+                    match collect_document_state(run.out_dir) {
+                        Ok(next) => {
+                            results.insert(next.digest(), pass);
+                            next
+                        }
+                        Err(error) => {
+                            eprintln!("prelum: {}: {error}", run.out_dir.display());
+                            failure = Some(IO);
+                            previous.clone()
+                        }
+                    }
+                } else {
+                    // A dump, a fatal error or an unsupported command ends the
+                    // run: do not feed its half-written state into another
+                    // pass.  Returning the previous state makes the loop stop
+                    // after this pass.
+                    results.insert(previous.digest(), pass);
+                    previous.clone()
+                }
+            }
+            Err(code) => {
+                failure = Some(code);
+                previous.clone()
+            }
+        }
+    });
+    if let Some(code) = failure {
+        return code;
+    }
+    let passes = match round {
+        RoundStop::Stable { passes, .. } | RoundStop::Unsettled { passes, .. } => passes,
+    };
+    let Some(pass) = results.remove(&round.digest()) else {
+        eprintln!("prelum: the final fixed-point pass result is missing");
+        return IO;
+    };
+    let settled = round.is_stable();
+    if pass.stop == Stop::EndOfInput {
+        if let Err(error) = materialize_document_state(run.out_dir, &state) {
+            eprintln!("prelum: {}: {error}", run.out_dir.display());
+            return IO;
+        }
+        if settled {
+            if let Some(store) = &mut store {
+                store::save_document_state(store, report_key, &state);
+            }
+        }
+    }
+    if pass.stop == Stop::EndOfInput {
+        if settled {
+            eprintln!(
+                "prelum: fixed point reached after {passes} {}",
+                passes_word(passes)
+            );
+        } else {
+            eprintln!(
+                "prelum: fixed point not reached after {passes} {} (budget {budget})",
+                passes_word(passes)
+            );
+        }
+    } else {
+        eprintln!("prelum: stopped after {passes} {}", passes_word(passes));
+    }
+    let outcome = finish_run(
+        run.options,
+        run.path,
+        run.dirs,
+        run.inputs,
+        &pass.interpreter,
+        pass.stop,
+    );
+    if pass.stop == Stop::EndOfInput && !settled && outcome == OK {
+        TYPESET
+    } else {
+        outcome
+    }
+}
+
+/// Write the final output and log from one completed pass.
+fn finish_run(
+    options: &Options,
+    path: &Path,
+    dirs: &[PathBuf],
+    inputs: &[PathBuf],
+    interpreter: &Interpreter,
+    stop: Stop,
+) -> u8 {
     // `\dump` ends the run so that the host can write the tables
     // (tex.web:20471); there is no page to draw.
     if stop == Stop::Dumped {
-        return write_format(options, &path, &interpreter);
+        return write_format(options, path, interpreter);
+    }
+
+    if options.target == Target::Pdf {
+        #[cfg(not(feature = "pdf"))]
+        {
+            eprintln!("prelum: -T pdf needs a build with the `pdf` feature");
+            return IO;
+        }
+        #[cfg(feature = "pdf")]
+        {
+            let scene = scene_of(interpreter, inputs);
+            let map = font_map(&options.map_files);
+            return write_pdf(
+                options,
+                path,
+                &scene,
+                dirs,
+                &map,
+                &options.encoding_dirs,
+                interpreter,
+                stop,
+            );
+        }
     }
 
     if options.target != Target::Svg {
-        return write_dvi(options, &path, &interpreter, stop);
+        return write_dvi(options, path, interpreter, stop);
     }
 
-    let scene = scene_of(&interpreter, &inputs);
+    let scene = scene_of(interpreter, inputs);
     let map = font_map(&options.map_files);
 
     let mut svg = String::new();
     if options.outlines {
-        let Some(fonts) = Fonts::load(&scene, &dirs, &map, &options.encoding_dirs) else {
+        let Some(fonts) = Fonts::load(&scene, dirs, &map, &options.encoding_dirs) else {
             return IO;
         };
         if let Err(error) = prelum_svg::write_outlines(&scene, &fonts, &mut svg) {
@@ -443,7 +1078,7 @@ fn compile(options: &Options) -> u8 {
             return TYPESET;
         }
     } else {
-        let Some(library) = library(&scene, &dirs, &map, &options.encoding_dirs) else {
+        let Some(library) = library(&scene, dirs, &map, &options.encoding_dirs) else {
             return IO;
         };
         let warnings = match prelum_svg::write_embedded(&scene, &library, &mut svg) {
@@ -463,7 +1098,7 @@ fn compile(options: &Options) -> u8 {
         }
     }
 
-    let output = output_path(options, &path, "svg");
+    let output = output_path(options, path, "svg");
     if let Some(parent) = output.parent() {
         if !parent.as_os_str().is_empty() {
             if let Err(error) = std::fs::create_dir_all(parent) {
@@ -512,6 +1147,8 @@ enum Target {
     Dvi,
     /// The page list, as XDV: the xetex personality's DVI-family format.
     Xdv,
+    /// The scene, as PDF.
+    Pdf,
 }
 
 /// The font table the DVI writer needs: name, checksum and sizes.
@@ -533,6 +1170,89 @@ impl prelum_dvi::FontTable for DviFonts<'_> {
             letterspace_delta: f.letterspace.map_or(0, |ls| ls.delta),
         })
     }
+
+    fn native_font(&self, font: u16) -> bool {
+        self.eqtb
+            .font(font)
+            .metrics
+            .as_ref()
+            .is_some_and(|metrics| metrics.open_type().is_some())
+    }
+}
+
+#[cfg(feature = "pdf")]
+fn write_pdf(
+    options: &Options,
+    input: &Path,
+    scene: &Scene,
+    dirs: &[PathBuf],
+    map: &prelum_font_tfm::Map,
+    encoding_dirs: &[PathBuf],
+    interpreter: &Interpreter,
+    stop: Stop,
+) -> u8 {
+    let Some(fonts) = Fonts::load(scene, dirs, map, encoding_dirs) else {
+        return IO;
+    };
+    let mut bytes = Vec::new();
+    let write_options = prelum_pdf::WriteOptions {
+        compress: options.pdf.compress,
+        version: prelum_pdf::PdfVersion {
+            major: options.pdf.version.major,
+            minor: options.pdf.version.minor,
+        },
+        metadata: prelum_pdf::Metadata {
+            title: options.pdf.title.clone(),
+            author: options.pdf.author.clone(),
+            subject: options.pdf.subject.clone(),
+            keywords: options.pdf.keywords.clone(),
+            creator: options.pdf.creator.clone(),
+        },
+        language: options.pdf.language.clone(),
+        annotations: Vec::new(),
+        outlines: Vec::new(),
+    };
+    if let Err(error) = prelum_pdf::write_with(scene, &fonts, &write_options, &mut bytes) {
+        eprintln!("prelum: {error}");
+        return TYPESET;
+    }
+    let output = output_path(options, input, "pdf");
+    if let Some(parent) = output.parent() {
+        if !parent.as_os_str().is_empty() {
+            if let Err(error) = std::fs::create_dir_all(parent) {
+                eprintln!("prelum: {}: {error}", parent.display());
+                return IO;
+            }
+        }
+    }
+    if let Err(error) = std::fs::write(&output, bytes) {
+        eprintln!("prelum: {}: {error}", output.display());
+        return IO;
+    }
+    let _ = std::fs::write(
+        output.with_extension("log"),
+        log_with(
+            &startup_text(options),
+            interpreter.transcript(),
+            scene.direction_problems(),
+        ),
+    );
+    let mut failed = !interpreter.diagnostics().is_empty();
+    for diagnostic in interpreter.diagnostics() {
+        print_diagnostic(&diagnostic.kind);
+    }
+    if let Stop::Unsupported(name) = stop {
+        failed = true;
+        eprintln!(
+            "! \\{} is not implemented yet",
+            String::from_utf8_lossy(interpreter.interner().name(name))
+        );
+    }
+    if failed {
+        TYPESET
+    } else {
+        OK
+    }
 }
 
 /// \shipout to DVI or XDV: the page list, not the scene.
@@ -550,8 +1270,19 @@ fn write_dvi(options: &Options, input: &Path, interpreter: &Interpreter, stop: S
     let counts = interpreter.page_counts();
     let comment = format!("prelum {}", env!("CARGO_PKG_VERSION"));
     let fonts = DviFonts { eqtb };
-    let (bytes, problems) =
-        prelum_dvi::write_as_with_problems(format, pages, &fonts, comment.as_bytes(), counts);
+    let parameters = prelum_dvi::DviParameters {
+        mag: eqtb.int_par(IntPar::Mag),
+        h_offset: eqtb.dimen_par(DimenPar::HOffset),
+        v_offset: eqtb.dimen_par(DimenPar::VOffset),
+    };
+    let (bytes, problems) = prelum_dvi::write_as_with_problems_and_parameters(
+        format,
+        pages,
+        &fonts,
+        comment.as_bytes(),
+        counts,
+        parameters,
+    );
 
     let output = output_path(options, input, extension);
     if let Some(parent) = output.parent() {
@@ -682,6 +1413,7 @@ fn source_path(input: &Path) -> PathBuf {
 fn job_name(options: &Options, input: &Path) -> String {
     match &options.jobname {
         Some(name) => name.clone(),
+        None if input == Path::new("<stdin>") => "texput".to_string(),
         None => input
             .file_stem()
             .map(|stem| stem.to_string_lossy().into_owned())
@@ -969,6 +1701,9 @@ struct FontEntry {
     name: Box<[u8]>,
     program: Program,
     encoding: Option<Vec<Option<Box<[u8]>>>>,
+    /// The program file as read, which the PDF writer embeds.
+    #[cfg_attr(not(feature = "pdf"), allow(dead_code))]
+    bytes: Option<Vec<u8>>,
     /// Whether a glyph's code is a TFM code or an OpenType glyph id, which
     /// is what `--outlines` needs when there is no encoding to map it.
     space: CodeSpace,
@@ -981,7 +1716,7 @@ enum Program {
     /// A Type1 charstring program.
     Type1(prelum_type1::Type1),
     /// An OpenType font, whose shape is `glyf` or `CFF `.
-    OpenType(OpenType),
+    OpenType(Box<OpenType>),
 }
 
 impl Fonts {
@@ -1004,6 +1739,7 @@ impl Fonts {
                     name: resolved.name,
                     program: Program::Virtual(vf.clone()),
                     encoding: None,
+                    bytes: None,
                     space: resolved.space,
                 });
                 continue;
@@ -1012,9 +1748,9 @@ impl Fonts {
                 eprintln!("prelum: cannot find {}", resolved.file);
                 return None;
             };
-            let program = if is_opentype(&resolved.file) {
+            let (parsed, bytes) = if is_opentype(&resolved.file) {
                 match OpenType::parse(&program) {
-                    Ok(font) => Program::OpenType(font),
+                    Ok(font) => (Program::OpenType(Box::new(font)), Some(program)),
                     Err(error) => {
                         eprintln!("prelum: {}: {error}", resolved.file);
                         return None;
@@ -1026,7 +1762,7 @@ impl Fonts {
                         if let Some(encoding) = &resolved.encoding {
                             font.set_encoding(encoding);
                         }
-                        Program::Type1(font)
+                        (Program::Type1(font), Some(program))
                     }
                     Err(error) => {
                         eprintln!("prelum: {}: {error}", resolved.file);
@@ -1036,8 +1772,9 @@ impl Fonts {
             };
             fonts.fonts.push(FontEntry {
                 name: resolved.name,
-                program,
+                program: parsed,
                 encoding: resolved.encoding,
+                bytes,
                 space: resolved.space,
             });
         }
@@ -1065,22 +1802,81 @@ impl prelum_svg::Glyphs for Fonts {
     }
 }
 
+#[cfg(feature = "pdf")]
+impl prelum_pdf::Fonts for Fonts {
+    fn outline(&self, font: &Font, code: u32) -> Option<GlyphPath> {
+        <Self as prelum_svg::Glyphs>::outline(self, font, code)
+    }
+
+    fn type1_program(&self, font: &Font) -> Option<prelum_pdf::Type1Program<'_>> {
+        let entry = self
+            .fonts
+            .iter()
+            .find(|entry| entry.name.as_ref() == font.name.as_ref())?;
+        let Program::Type1(type1) = &entry.program else {
+            return None;
+        };
+        let data = entry.bytes.as_deref()?;
+        Some(prelum_pdf::Type1Program {
+            data,
+            encoding: Some(type1.encoding()),
+        })
+    }
+
+    fn open_type_program(&self, font: &Font) -> Option<prelum_pdf::OpenTypeProgram<'_>> {
+        let entry = self
+            .fonts
+            .iter()
+            .find(|entry| entry.name.as_ref() == font.name.as_ref())?;
+        let Program::OpenType(_) = &entry.program else {
+            return None;
+        };
+        let data = entry.bytes.as_deref()?;
+        Some(prelum_pdf::OpenTypeProgram { data })
+    }
+
+    fn open_type_glyph_id(&self, font: &Font, code: u32) -> Option<u16> {
+        let entry = self
+            .fonts
+            .iter()
+            .find(|entry| entry.name.as_ref() == font.name.as_ref())?;
+        open_type_glyph(entry, code)
+    }
+
+    fn open_type_glyph_name(&self, font: &Font, glyph: u16) -> Option<&[u8]> {
+        let entry = self
+            .fonts
+            .iter()
+            .find(|entry| entry.name.as_ref() == font.name.as_ref())?;
+        let Program::OpenType(otf) = &entry.program else {
+            return None;
+        };
+        otf.glyph_name(glyph)
+    }
+}
+
+/// The glyph an OpenType program uses for a code in the scene's code space.
+fn open_type_glyph(entry: &FontEntry, code: u32) -> Option<u16> {
+    let Program::OpenType(otf) = &entry.program else {
+        return None;
+    };
+    match &entry.encoding {
+        Some(names) => otf.glyph_id(names.get(code as usize)?.as_deref()?),
+        // A native page's code is already the glyph id; there is no cmap
+        // step and no encoding file to consult.
+        None if entry.space == CodeSpace::GlyphId => u16::try_from(code).ok(),
+        None => otf.glyph_id_for_char(char::from_u32(code)?),
+    }
+}
+
 /// A glyph from one program, at the font's size.
 fn outline_of(entry: &FontEntry, size: i32, code: u32) -> Option<GlyphPath> {
-    {
-        match &entry.program {
-            Program::Virtual(_) => None,
-            Program::Type1(type1) => type1.outline(code, size).ok().flatten(),
-            Program::OpenType(otf) => {
-                let glyph = match &entry.encoding {
-                    Some(names) => otf.glyph_id(names.get(code as usize)?.as_deref()?),
-                    // A native page's code is already the glyph id; there is
-                    // no cmap step and no encoding file to consult.
-                    None if entry.space == CodeSpace::GlyphId => u16::try_from(code).ok(),
-                    None => otf.glyph_id_for_char(char::from_u32(code)?),
-                }?;
-                otf.outline(glyph, size).ok().flatten()
-            }
+    match &entry.program {
+        Program::Virtual(_) => None,
+        Program::Type1(type1) => type1.outline(code, size).ok().flatten(),
+        Program::OpenType(otf) => {
+            let glyph = open_type_glyph(entry, code)?;
+            otf.outline(glyph, size).ok().flatten()
         }
     }
 }
@@ -1163,12 +1959,612 @@ impl FileSource for Files {
     }
 }
 
+/// The host hooks backing the LuaTeX libraries in `\directlua`.
+#[cfg(feature = "lua")]
+mod cli_lua_host {
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+    use std::rc::Rc;
+
+    use prelum_expand::eqtb::{
+        Code, Glue, ATTRIBUTE_BASE, REGISTERS, UNUSED_ATTRIBUTE,
+    };
+    use prelum_expand::{LuaHostChanges, LuaHostSnapshot, Meaning};
+    use prelum_lua::{
+        GlueSpec, Host, PdfValue, TexKind, TexRegister, TexValue, TokenData, TokenScanRequest,
+        TokenScanValue,
+    };
+
+    #[derive(Clone, Copy, Debug)]
+    pub(super) struct HostToken {
+        pub(super) meaning: Meaning,
+        pub(super) lua_call: Option<(i32, i32, bool)>,
+    }
+
+    #[derive(Default)]
+    pub(super) struct HostState {
+        pub(super) hashtokens: Vec<String>,
+        pub(super) tokens: BTreeMap<String, HostToken>,
+        pub(super) counts: BTreeMap<u16, i32>,
+        pub(super) attributes: BTreeMap<u16, i32>,
+        pub(super) dimens: BTreeMap<u16, i32>,
+        pub(super) skips: BTreeMap<u16, GlueSpec>,
+        pub(super) mu_skips: BTreeMap<u16, GlueSpec>,
+        pub(super) catcodes: Vec<u8>,
+        pub(super) lower: Vec<i32>,
+        pub(super) upper: Vec<i32>,
+        pub(super) sfcode: Vec<i32>,
+        pub(super) mathcode: Vec<i32>,
+        pub(super) delcode: Vec<i32>,
+        pub(super) int_pars: BTreeMap<String, i32>,
+        pub(super) dimen_pars: BTreeMap<String, i32>,
+        pub(super) glue_pars: BTreeMap<String, GlueSpec>,
+        pub(super) changes: LuaHostChanges,
+    }
+
+    fn glue_spec(glue: Glue) -> GlueSpec {
+        GlueSpec {
+            width: i64::from(glue.width),
+            stretch: i64::from(glue.stretch),
+            shrink: i64::from(glue.shrink),
+            stretch_order: i64::from(glue.stretch_order),
+            shrink_order: i64::from(glue.shrink_order),
+        }
+    }
+
+    fn expand_glue(glue: GlueSpec) -> Glue {
+        Glue {
+            width: glue.width as i32,
+            stretch: glue.stretch as i32,
+            stretch_order: glue.stretch_order.clamp(0, 3) as u8,
+            shrink: glue.shrink as i32,
+            shrink_order: glue.shrink_order.clamp(0, 3) as u8,
+        }
+    }
+
+    fn command_id(name: &str) -> i32 {
+        prelum_lua::token_command_id(name).unwrap_or(133)
+    }
+
+    fn token_data(name: &str, token: HostToken) -> TokenData {
+        if let Some((command, index, protected)) = token.lua_call {
+            return TokenData {
+                command,
+                index,
+                mode: index,
+                csname: Some(name.to_string()),
+                active: false,
+                protected,
+            };
+        }
+        let meaning = token.meaning;
+        let (command, index, mode) = match meaning {
+            Meaning::Undefined => (command_id("undefined_cs"), -1, 0),
+            Meaning::Relax => (command_id("relax"), 0, 0),
+            Meaning::Macro(_) => (command_id("call"), 0, 0),
+            Meaning::Primitive(primitive) => {
+                let primitive_name = String::from_utf8_lossy(primitive.name());
+                let command = prelum_lua::token_command_id(&primitive_name)
+                    .unwrap_or_else(|| command_id("call"));
+                (command, 0, 0)
+            }
+            Meaning::Count(register) => {
+                if register >= ATTRIBUTE_BASE {
+                    let index = i32::from(register - ATTRIBUTE_BASE);
+                    (command_id("assign_attr"), index, index)
+                } else {
+                    let index = i32::from(register);
+                    (command_id("assign_int"), index, index)
+                }
+            }
+            Meaning::Dimen(register) => {
+                let index = i32::from(register);
+                (command_id("assign_dimen"), index, index)
+            }
+            Meaning::Skip(register) => {
+                let index = i32::from(register);
+                (command_id("assign_glue"), index, index)
+            }
+            Meaning::MuSkip(register) => {
+                let index = i32::from(register);
+                (command_id("assign_mu_glue"), index, index)
+            }
+            Meaning::Toks(register) => {
+                let index = i32::from(register);
+                (command_id("assign_toks"), index, index)
+            }
+            Meaning::Font(font) => (command_id("set_font"), i32::from(font), i32::from(font)),
+            Meaning::Char(ch) => {
+                let index = ch as i32;
+                (command_id("char_given"), index, index)
+            }
+            Meaning::CharToken { ch, cat } => {
+                let name = match cat.as_u8() {
+                    10 => "spacer",
+                    11 => "letter",
+                    _ => "other_char",
+                };
+                let index = ch as i32;
+                (command_id(name), index, index)
+            }
+            Meaning::MathChar(value) => (
+                command_id("math_given"),
+                value as i32,
+                value as i32,
+            ),
+            Meaning::UMathChar(value) => (
+                command_id("math_given"),
+                value as i32,
+                value as i32,
+            ),
+            Meaning::IntPar(_) => (command_id("assign_int"), 0, 0),
+            Meaning::DimenPar(_) => (command_id("assign_dimen"), 0, 0),
+            Meaning::GluePar(_) => (command_id("assign_glue"), 0, 0),
+            Meaning::ToksPar(_) => (command_id("assign_toks"), 0, 0),
+        };
+        TokenData {
+            command,
+            index,
+            mode,
+            csname: Some(name.to_string()),
+            active: false,
+            protected: false,
+        }
+    }
+
+    impl HostState {
+        pub(super) fn from_snapshot(snapshot: &LuaHostSnapshot) -> HostState {
+            let mut state = HostState {
+                hashtokens: snapshot.hashtokens.clone(),
+                ..HostState::default()
+            };
+            for (name, meaning) in &snapshot.tokens {
+                state.tokens.insert(
+                    name.clone(),
+                    HostToken {
+                        meaning: *meaning,
+                        lua_call: None,
+                    },
+                );
+            }
+            state.counts = snapshot
+                .counts
+                .iter()
+                .map(|&(index, value)| (index, value))
+                .collect();
+            state.attributes = snapshot
+                .attributes
+                .iter()
+                .map(|&(index, value)| (index, value))
+                .collect();
+            state.dimens = snapshot
+                .dimens
+                .iter()
+                .map(|&(index, value)| (index, value))
+                .collect();
+            state.skips = snapshot
+                .skips
+                .iter()
+                .map(|&(index, value)| (index, glue_spec(value)))
+                .collect();
+            state.mu_skips = snapshot
+                .mu_skips
+                .iter()
+                .map(|&(index, value)| (index, glue_spec(value)))
+                .collect();
+            state.catcodes = snapshot.catcodes.clone();
+            state.lower = snapshot.lower.clone();
+            state.upper = snapshot.upper.clone();
+            state.sfcode = snapshot.sfcode.clone();
+            state.mathcode = snapshot.mathcode.clone();
+            state.delcode = snapshot.delcode.clone();
+            state.int_pars = snapshot
+                .int_pars
+                .iter()
+                .cloned()
+                .collect();
+            state.dimen_pars = snapshot
+                .dimen_pars
+                .iter()
+                .cloned()
+                .collect();
+            state.glue_pars = snapshot
+                .glue_pars
+                .iter()
+                .map(|(name, glue)| (name.clone(), glue_spec(*glue)))
+                .collect();
+            state
+        }
+
+        fn resolve_index(&self, kind: TexKind, register: &TexRegister) -> Result<u16, String> {
+            match register {
+                TexRegister::Index(index) => {
+                    let index = u16::try_from(*index)
+                        .ok()
+                        .filter(|index| usize::from(*index) < REGISTERS)
+                        .ok_or_else(|| format!("{} register {} out of range", kind.name(), index))?;
+                    Ok(index)
+                }
+                TexRegister::Name(name) => {
+                    let Some(token) = self.tokens.get(name) else {
+                        return Err(format!("{} register '{name}' is undefined", kind.name()));
+                    };
+                    match (kind, token.meaning) {
+                        (TexKind::Count, Meaning::Count(index)) if index < ATTRIBUTE_BASE => {
+                            Ok(index)
+                        }
+                        (TexKind::Attribute, Meaning::Count(index))
+                            if index >= ATTRIBUTE_BASE =>
+                        {
+                            Ok(index - ATTRIBUTE_BASE)
+                        }
+                        (TexKind::Dimen, Meaning::Dimen(index)) => Ok(index),
+                        (TexKind::Skip | TexKind::Glue, Meaning::Skip(index)) => Ok(index),
+                        (TexKind::MuSkip | TexKind::MuGlue, Meaning::MuSkip(index)) => Ok(index),
+                        (TexKind::Toks, Meaning::Toks(index)) => Ok(index),
+                        _ => Err(format!(
+                            "control sequence '{name}' is not a {} register",
+                            kind.name()
+                        )),
+                    }
+                }
+            }
+        }
+
+        fn lookup_int(&self, values: &[i32], index: u16, default: i32) -> i32 {
+            values.get(usize::from(index)).copied().unwrap_or(default)
+        }
+
+        fn get_register(
+            &self,
+            kind: TexKind,
+            register: &TexRegister,
+        ) -> Result<TexValue, String> {
+            let index = self.resolve_index(kind, register)?;
+            let value = match kind {
+                TexKind::Count => {
+                    TexValue::Int(i64::from(self.counts.get(&index).copied().unwrap_or(0)))
+                }
+                TexKind::Attribute => TexValue::Int(i64::from(
+                    self.attributes
+                        .get(&index)
+                        .copied()
+                        .unwrap_or(UNUSED_ATTRIBUTE),
+                )),
+                TexKind::Dimen => {
+                    TexValue::Int(i64::from(self.dimens.get(&index).copied().unwrap_or(0)))
+                }
+                TexKind::Skip | TexKind::Glue => {
+                    TexValue::Glue(self.skips.get(&index).copied().unwrap_or_default())
+                }
+                TexKind::MuSkip | TexKind::MuGlue => {
+                    TexValue::Glue(self.mu_skips.get(&index).copied().unwrap_or_default())
+                }
+                TexKind::Catcode => TexValue::Int(i64::from(
+                    self.catcodes
+                        .get(usize::from(index))
+                        .copied()
+                        .unwrap_or(12),
+                )),
+                TexKind::Lccode => {
+                    TexValue::Int(i64::from(self.lookup_int(&self.lower, index, 0)))
+                }
+                TexKind::Uccode => {
+                    TexValue::Int(i64::from(self.lookup_int(&self.upper, index, 0)))
+                }
+                TexKind::Sfcode => {
+                    TexValue::Int(i64::from(self.lookup_int(&self.sfcode, index, 1000)))
+                }
+                TexKind::Mathcode => {
+                    TexValue::Int(i64::from(self.lookup_int(&self.mathcode, index, 0)))
+                }
+                TexKind::Delcode => {
+                    TexValue::Int(i64::from(self.lookup_int(&self.delcode, index, 0)))
+                }
+                TexKind::Toks => TexValue::Nil,
+                TexKind::Box => {
+                    return Err("tex.box is handled by the interpreter's handle boundary".to_string())
+                }
+                TexKind::List | TexKind::Nest => TexValue::Nil,
+            };
+            Ok(value)
+        }
+
+        fn set_register(
+            &mut self,
+            kind: TexKind,
+            register: &TexRegister,
+            value: TexValue,
+            global: bool,
+        ) -> Result<(), String> {
+            let index = self.resolve_index(kind, register)?;
+            match kind {
+                TexKind::Count => {
+                    let TexValue::Int(number) = value else {
+                        return Err("integer expected".to_string());
+                    };
+                    let number = i32::try_from(number).map_err(|_| "count out of range".to_string())?;
+                    self.counts.insert(index, number);
+                    self.changes.counts.push((index, number, global));
+                }
+                TexKind::Attribute => {
+                    let TexValue::Int(number) = value else {
+                        return Err("integer expected".to_string());
+                    };
+                    let number = i32::try_from(number).map_err(|_| "attribute out of range".to_string())?;
+                    self.attributes.insert(index, number);
+                    self.changes.attributes.push((index, number, global));
+                }
+                TexKind::Dimen => {
+                    let TexValue::Int(number) = value else {
+                        return Err("integer expected".to_string());
+                    };
+                    let number = i32::try_from(number).map_err(|_| "dimen out of range".to_string())?;
+                    self.dimens.insert(index, number);
+                    self.changes.dimens.push((index, number, global));
+                }
+                TexKind::Skip | TexKind::Glue => {
+                    let TexValue::Glue(glue) = value else {
+                        return Err("glue specification expected".to_string());
+                    };
+                    self.skips.insert(index, glue);
+                    self.changes.skips.push((index, expand_glue(glue), global));
+                }
+                TexKind::MuSkip | TexKind::MuGlue => {
+                    let TexValue::Glue(glue) = value else {
+                        return Err("glue specification expected".to_string());
+                    };
+                    self.mu_skips.insert(index, glue);
+                    self.changes.mu_skips.push((index, expand_glue(glue), global));
+                }
+                TexKind::Catcode => {
+                    let TexValue::Int(number) = value else {
+                        return Err("integer expected".to_string());
+                    };
+                    let cat = u8::try_from(number.clamp(0, 15)).unwrap_or(12);
+                    if let Some(slot) = self.catcodes.get_mut(usize::from(index)) {
+                        *slot = cat;
+                    }
+                    self.changes.catcodes.push((u32::from(index), cat, global));
+                }
+                TexKind::Lccode | TexKind::Uccode | TexKind::Sfcode | TexKind::Mathcode | TexKind::Delcode => {
+                    let TexValue::Int(number) = value else {
+                        return Err("integer expected".to_string());
+                    };
+                    let number = i32::try_from(number).map_err(|_| "code out of range".to_string())?;
+                    let (table, code) = match kind {
+                        TexKind::Lccode => (&mut self.lower, Code::Lower),
+                        TexKind::Uccode => (&mut self.upper, Code::Upper),
+                        TexKind::Sfcode => (&mut self.sfcode, Code::SpaceFactor),
+                        TexKind::Mathcode => (&mut self.mathcode, Code::Math),
+                        _ => (&mut self.delcode, Code::Delimiter),
+                    };
+                    if let Some(slot) = table.get_mut(usize::from(index)) {
+                        *slot = number;
+                    }
+                    self.changes.codes.push((code, u32::from(index), number, global));
+                }
+                TexKind::Toks | TexKind::Box | TexKind::List | TexKind::Nest => {
+                    return Err(format!("tex.{} is not host-settable", kind.name()));
+                }
+            }
+            Ok(())
+        }
+    }
+
+    pub(super) struct CliLuaHost {
+        pub(super) state: Rc<RefCell<HostState>>,
+    }
+
+    impl Host for CliLuaHost {
+        fn tex_get(&mut self, kind: TexKind, register: &TexRegister) -> Result<TexValue, String> {
+            self.state.borrow().get_register(kind, register)
+        }
+
+        fn tex_get_named(&mut self, name: &str) -> Result<TexValue, String> {
+            let state = self.state.borrow();
+            if let Some(&value) = state.int_pars.get(name) {
+                return Ok(TexValue::Int(i64::from(value)));
+            }
+            if let Some(&value) = state.dimen_pars.get(name) {
+                return Ok(TexValue::Int(i64::from(value)));
+            }
+            if let Some(&value) = state.glue_pars.get(name) {
+                return Ok(TexValue::Glue(value));
+            }
+            Err(format!("prelum-lua: unknown eqtb name '{name}'"))
+        }
+
+        fn tex_set_named(&mut self, name: &str, value: TexValue) -> Result<(), String> {
+            let mut state = self.state.borrow_mut();
+            if state.int_pars.contains_key(name) {
+                let TexValue::Int(number) = value else {
+                    return Err("integer expected".to_string());
+                };
+                let number = i32::try_from(number).map_err(|_| "value out of range".to_string())?;
+                state.int_pars.insert(name.to_string(), number);
+                state.changes.int_pars.push((name.to_string(), number, false));
+                return Ok(());
+            }
+            if state.dimen_pars.contains_key(name) {
+                let TexValue::Int(number) = value else {
+                    return Err("integer expected".to_string());
+                };
+                let number = i32::try_from(number).map_err(|_| "value out of range".to_string())?;
+                state.dimen_pars.insert(name.to_string(), number);
+                state.changes.dimen_pars.push((name.to_string(), number, false));
+                return Ok(());
+            }
+            if state.glue_pars.contains_key(name) {
+                let TexValue::Glue(glue) = value else {
+                    return Err("glue specification expected".to_string());
+                };
+                state.glue_pars.insert(name.to_string(), glue);
+                state.changes.glue_pars.push((
+                    name.to_string(),
+                    expand_glue(glue),
+                    false,
+                ));
+                return Ok(());
+            }
+            Err(format!("prelum-lua: unknown eqtb name '{name}'"))
+        }
+
+        fn tex_set(
+            &mut self,
+            kind: TexKind,
+            register: &TexRegister,
+            value: TexValue,
+        ) -> Result<(), String> {
+            self.state
+                .borrow_mut()
+                .set_register(kind, register, value, false)
+        }
+
+        fn tex_set_global(
+            &mut self,
+            kind: TexKind,
+            register: &TexRegister,
+            value: TexValue,
+            global: bool,
+            _protected: bool,
+        ) -> Result<(), String> {
+            self.state
+                .borrow_mut()
+                .set_register(kind, register, value, global)
+        }
+
+        fn tex_hashtokens(&mut self) -> Result<Vec<String>, String> {
+            Ok(self.state.borrow().hashtokens.clone())
+        }
+
+        fn tex_get_local_level(&mut self) -> Result<i64, String> {
+            Ok(0)
+        }
+
+        fn tex_forcehmode(&mut self, _leave_hmode: bool) -> Result<i64, String> {
+            Ok(0)
+        }
+
+        fn tex_show_context(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn token_lookup(&mut self, name: &str) -> Result<Option<TokenData>, String> {
+            let state = self.state.borrow();
+            Ok(state
+                .tokens
+                .get(name)
+                .copied()
+                .map(|token| token_data(name, token)))
+        }
+
+        fn token_set_char(
+            &mut self,
+            name: &str,
+            value: i64,
+            global: bool,
+        ) -> Result<(), String> {
+            if value < 0 {
+                return Ok(());
+            }
+            let ch = u32::try_from(value)
+                .ok()
+                .and_then(char::from_u32)
+                .unwrap_or('\0');
+            let meaning = Meaning::Char(ch);
+            let mut state = self.state.borrow_mut();
+            state.tokens.insert(
+                name.to_string(),
+                HostToken {
+                    meaning,
+                    lua_call: None,
+                },
+            );
+            state.changes.tokens.push((name.to_string(), meaning, global));
+            Ok(())
+        }
+
+        fn token_set_lua(
+            &mut self,
+            name: &str,
+            index: i64,
+            _global: bool,
+            protected: bool,
+        ) -> Result<(), String> {
+            let command = if protected {
+                command_id("lua_call")
+            } else {
+                command_id("lua_expandable_call")
+            };
+            let index = index as i32;
+            let mut state = self.state.borrow_mut();
+            let meaning = state
+                .tokens
+                .get(name)
+                .map(|token| token.meaning)
+                .unwrap_or(Meaning::Undefined);
+            state.tokens.insert(
+                name.to_string(),
+                HostToken {
+                    meaning,
+                    lua_call: Some((command, index, protected)),
+                },
+            );
+            Ok(())
+        }
+
+        fn token_is_defined(&mut self, name: &str, global: bool) -> Result<bool, String> {
+            let state = self.state.borrow();
+            let Some(token) = state.tokens.get(name) else {
+                return Ok(false);
+            };
+            if global {
+                return Ok(true);
+            }
+            Ok(token.lua_call.is_some() || token.meaning != Meaning::Undefined)
+        }
+
+        fn token_put_next(&mut self, _tokens: &[TokenData]) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn token_scan(&mut self, request: &TokenScanRequest) -> Result<TokenScanValue, String> {
+            Err(format!("prelum-lua: {} requires a host hook", request.name()))
+        }
+
+        fn pdf_call(&mut self, name: &str, _args: &[PdfValue]) -> Result<PdfValue, String> {
+            match name {
+                "getcreationdate" => Ok(PdfValue::String(
+                    prelum_expand::expand::PDFTEX_CREATION_DATE.as_bytes().to_vec(),
+                )),
+                _ => Err(format!("prelum-lua: pdf.{name} requires a host hook")),
+            }
+        }
+    }
+}
+
 /// `\directlua`'s interpreter, when the build has one.
 #[cfg(feature = "lua")]
 struct LuaHook {
     lua: prelum_lua::Lua,
+    host: std::rc::Rc<std::cell::RefCell<cli_lua_host::HostState>>,
     /// The machine facts a recorded run read, in the order it read them.
     replay: Vec<(String, Option<String>)>,
+}
+
+#[cfg(feature = "lua")]
+impl LuaHook {
+    fn new(inputs: &[std::path::PathBuf], replay: Vec<(String, Option<String>)>) -> LuaHook {
+        let host = std::rc::Rc::new(std::cell::RefCell::new(cli_lua_host::HostState::default()));
+        let lua = prelum_lua::Lua::with_roots_and_host(
+            inputs,
+            Box::new(cli_lua_host::CliLuaHost {
+                state: std::rc::Rc::clone(&host),
+            }),
+        );
+        LuaHook { lua, host, replay }
+    }
 }
 
 /// The `LUA READ` lines of a recorded run, as the reads they record.
@@ -1176,6 +2572,7 @@ struct LuaHook {
 /// The line is `LUA READ <name>=<value>`, or `LUA READ <name>` for a fact
 /// whose value was absent.  The first `=` separates the two, so a name may
 /// contain `:` (`os.getenv:HOME`) and a value may be anything after it.
+#[cfg(feature = "lua")]
 fn replay_reads(path: &std::path::Path) -> Vec<(String, Option<String>)> {
     let Ok(text) = std::fs::read_to_string(path) else {
         return Vec::new();
@@ -1200,6 +2597,14 @@ impl prelum_expand::LuaSource for LuaHook {
             toks: input.toks.clone(),
             reads,
         });
+    }
+
+    fn prime_host(&mut self, snapshot: &prelum_expand::LuaHostSnapshot) {
+        *self.host.borrow_mut() = cli_lua_host::HostState::from_snapshot(snapshot);
+    }
+
+    fn take_host_changes(&mut self) -> prelum_expand::LuaHostChanges {
+        std::mem::take(&mut self.host.borrow_mut().changes)
     }
 
     fn run(&mut self, code: &[u8]) -> Result<prelum_expand::LuaOutput, String> {
@@ -1259,8 +2664,8 @@ fn usage() {
          \n\
          OPTIONS:\n\
          \x20   -o FILE                 output path (default: JOBNAME.EXT)\n\
-         \x20   -T svg|dvi|xdv          what to write: the scene, or the page list\n\
-         \x20                           (dvi under pdftex, xdv under xetex)\n\
+         \x20   -T svg|dvi|xdv|pdf      what to write: the scene, the page list,\n\
+         \x20                           or PDF (pdf needs --features pdf)\n\
          \x20   --personality pdftex|xetex|luatex  which engine to be (default pdftex)\n\
          \x20   --jobname NAME          the name of the output and the log\n\
          \x20   --output-directory DIR  where they go\n\
@@ -1269,7 +2674,20 @@ fn usage() {
          \x20   --map-file FILE         which program a font name is drawn from\n\
          \x20   --encoding-dir DIR      where a map line's .enc files live\n\
          \x20   --outlines              draw each glyph as a path, embed no font\n\
+         \x20   --pdf-compress=on|off  compress PDF streams (default on)\n\
+         \x20   --no-compress-pdf       same as --pdf-compress=off\n\
+         \x20   --pdf-version=1.4|1.7|2.0  PDF header version (default 1.7)\n\
+         \x20   --pdf-title TEXT        PDF document title\n\
+         \x20   --pdf-author TEXT       PDF document author\n\
+         \x20   --pdf-subject TEXT      PDF document subject\n\
+         \x20   --pdf-keywords TEXT     PDF document keywords\n\
+         \x20   --pdf-creator TEXT      PDF document creator\n\
+         \x20   --pdf-language TAG      PDF document language, e.g. en-US\n\
          \x20   --format FILE           load a dumped format first\n\
+         \x20   --fixed-point N         rerun up to N passes until written files\n\
+         \x20                           (.aux, .toc, ...) stop changing\n\
+         \x20   --store-dir DIR         persistent content-addressed report cache\n\
+         \x20                           for fixed-point runs\n\
          \x20   --lua-replay LOG        replay the machine facts a LOG recorded\n\
          \x20   -ini                    start as iniTeX, to build a format\n\
          \x20   -h, --help              this message\n\

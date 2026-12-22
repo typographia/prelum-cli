@@ -405,3 +405,80 @@ fn an_extgstate_alpha_composites_the_form_it_names() {
     let svg = std::fs::read_to_string(dir.join("page.svg")).expect("the SVG is there");
     assert!(svg.contains("opacity=\"0.5000\""), "{svg}");
 }
+
+#[test]
+fn xetex_tfm_text_stays_classic_in_xdv() {
+    let Some(fonts) = fonts() else { return };
+    if !fonts.join("cmr10.tfm").is_file() {
+        return;
+    }
+    let dir = scratch("xdv-tfm");
+    let tex = dir.join("page.tex");
+    std::fs::write(
+        &tex,
+        r"\font\a=cmr10 at 10pt \shipout\vbox{\hbox{\a H}}\end",
+    )
+    .expect("the document is written");
+    let out = prelum(&[
+        tex.to_str().expect("a path"),
+        "--personality",
+        "xetex",
+        "-T",
+        "xdv",
+        "--font-dir",
+        fonts.to_str().expect("a path"),
+        "--output-directory",
+        dir.to_str().expect("a path"),
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let bytes = std::fs::read(dir.join("page.xdv")).expect("the page list is there");
+    assert_eq!(&bytes[..2], &[247, 7], "an XDV preamble");
+    struct Widths;
+    impl prelum_dvi::read::Metrics for Widths {
+        fn width(&self, _name: &[u8], _size: i32, _ch: u32) -> Option<i32> {
+            Some(655_360)
+        }
+    }
+    let document = prelum_dvi::read::read(&bytes, &Widths).expect("classic XDV reads");
+    assert_eq!(document.fonts[0].as_ref().expect("font 0").name, b"cmr10");
+    match document.pages[0].items.as_slice() {
+        [prelum_dvi::read::Item::Glyph { font, ch, .. }] => {
+            assert_eq!(*font, 0);
+            assert_eq!(*ch, u32::from(b'H'));
+        }
+        other => panic!("expected one classic glyph, got {other:?}"),
+    }
+}
+
+#[test]
+fn dvi_preamble_records_the_mag_parameter() {
+    let Some(fonts) = fonts() else { return };
+    let dir = scratch("dvi-mag");
+    let tex = dir.join("mag.tex");
+    let document = format!("\\mag=2000 {DOCUMENT}");
+    std::fs::write(&tex, document).expect("the document is written");
+    let out = prelum(&[
+        tex.to_str().expect("a path"),
+        "-T",
+        "dvi",
+        "--font-dir",
+        fonts.to_str().expect("a path"),
+        "--output-directory",
+        dir.to_str().expect("a path"),
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let dvi = std::fs::read(dir.join("mag.dvi")).expect("the DVI is there");
+    assert!(dvi.len() >= 15, "a DVI preamble is at least 15 bytes");
+    let mag = u32::from_be_bytes([dvi[10], dvi[11], dvi[12], dvi[13]]);
+    assert_eq!(mag, 2000, "the DVI preamble carries eqtb \\mag");
+}
