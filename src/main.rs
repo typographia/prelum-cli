@@ -31,7 +31,7 @@ use prelum_input::{
     DocumentState, KeyBuilder, Lexer, Personality, RoundStop, Sha256, Token,
 };
 use prelum_scene::{CodeSpace, Font, FontId, Scene};
-use prelum_type1::{Library, Path as GlyphPath};
+use prelum_type1::Path as GlyphPath;
 
 #[allow(dead_code)]
 mod store;
@@ -1069,19 +1069,23 @@ fn finish_run(
     let map = font_map(&options.map_files);
 
     let mut svg = String::new();
+    let Some(fonts) = Fonts::load(&scene, dirs, &map, &options.encoding_dirs) else {
+        return IO;
+    };
     if options.outlines {
-        let Some(fonts) = Fonts::load(&scene, dirs, &map, &options.encoding_dirs) else {
-            return IO;
-        };
         if let Err(error) = prelum_svg::write_outlines(&scene, &fonts, &mut svg) {
             eprintln!("prelum: {error}");
             return TYPESET;
         }
     } else {
-        let Some(library) = library(&scene, dirs, &map, &options.encoding_dirs) else {
+        if let Some(name) = fonts.virtual_font() {
+            eprintln!(
+                "prelum: {} is a virtual font; the embedded mode cannot set it, use --outlines",
+                String::from_utf8_lossy(name)
+            );
             return IO;
-        };
-        let warnings = match prelum_svg::write_embedded(&scene, &library, &mut svg) {
+        }
+        let warnings = match prelum_svg::write_embedded_fonts(&scene, &fonts, &mut svg) {
             Ok(warnings) => warnings,
             Err(error) => {
                 eprintln!("prelum: {error}");
@@ -1656,41 +1660,6 @@ fn is_opentype(file: &str) -> bool {
         .any(|extension| lower.ends_with(extension))
 }
 
-/// The Type1 programs the scene's fonts need, or `None` when one is missing.
-fn library(
-    scene: &Scene,
-    dirs: &[PathBuf],
-    map: &prelum_font_tfm::Map,
-    encoding_dirs: &[PathBuf],
-) -> Option<Library> {
-    let mut library = Library::new();
-    for resolved in resolve(scene, map, encoding_dirs, dirs)? {
-        if resolved.virtual_font.is_some() {
-            // Embedding a virtual font means embedding its base font and
-            // rewriting the codes, which this mode does not do yet.  Say so
-            // rather than writing text in a face that is not there.
-            eprintln!(
-                "prelum: {} is a virtual font; the embedded mode cannot set it, use --outlines",
-                String::from_utf8_lossy(&resolved.name)
-            );
-            return None;
-        }
-        let Some(program) = read_named(dirs, &resolved.file) else {
-            eprintln!("prelum: cannot find {}", resolved.file);
-            return None;
-        };
-        let inserted = match &resolved.encoding {
-            Some(encoding) => library.insert_with_encoding(&resolved.name, &program, encoding),
-            None => library.insert(&resolved.name, &program),
-        };
-        if let Err(error) = inserted {
-            eprintln!("prelum: {}: {error}", resolved.file);
-            return None;
-        }
-    }
-    Some(library)
-}
-
 /// The programs the scene's fonts need, each read as the format its file
 /// names: a Type1 program or an OpenType font.
 struct Fonts {
@@ -1781,6 +1750,14 @@ impl Fonts {
         }
         Some(fonts)
     }
+
+    /// The first virtual font the scene names, if any.
+    fn virtual_font(&self) -> Option<&[u8]> {
+        self.fonts.iter().find_map(|entry| match entry.program {
+            Program::Virtual(_) => Some(entry.name.as_ref()),
+            _ => None,
+        })
+    }
 }
 
 impl prelum_svg::Glyphs for Fonts {
@@ -1800,6 +1777,87 @@ impl prelum_svg::Glyphs for Fonts {
             return outline_of(base, font.size, base_code);
         }
         outline_of(entry, font.size, code)
+    }
+}
+
+impl prelum_svg::FontPrograms for Fonts {
+    fn program(&self, font: &Font) -> Option<&[u8]> {
+        let entry = self
+            .fonts
+            .iter()
+            .find(|entry| entry.name.as_ref() == font.name.as_ref())?;
+        match &entry.program {
+            Program::Virtual(_) => None,
+            Program::Type1(_) | Program::OpenType(_) => entry.bytes.as_deref(),
+        }
+    }
+
+    fn character(&self, font: &Font, code: u32) -> Option<char> {
+        let entry = self
+            .fonts
+            .iter()
+            .find(|entry| entry.name.as_ref() == font.name.as_ref())?;
+        match &entry.program {
+            Program::Virtual(_) => None,
+            Program::Type1(type1) => type1
+                .unicode(code)
+                .or_else(|| prelum_svg::char_for(code)),
+            Program::OpenType(otf) => match &entry.encoding {
+                Some(names) => {
+                    let name = names.get(code as usize)?.as_deref()?;
+                    prelum_type1::unicode(name)
+                }
+                // A native font's scene code is already a glyph id.  Without
+                // the shaped string there is no character to write, so the
+                // writer draws the run as outlines.
+                None if entry.space == CodeSpace::GlyphId => None,
+                None => {
+                    let ch = char::from_u32(code)?;
+                    otf.glyph_id_for_char(ch)?;
+                    Some(ch)
+                }
+            },
+        }
+    }
+
+    fn face(
+        &self,
+        font: &Font,
+        id: FontId,
+        space: CodeSpace,
+        codes: &[u32],
+    ) -> Result<Option<prelum_svg::Face>, prelum_svg::Error> {
+        let Some(entry) = self
+            .fonts
+            .iter()
+            .find(|entry| entry.name.as_ref() == font.name.as_ref())
+        else {
+            return Ok(None);
+        };
+        match &entry.program {
+            Program::Virtual(_) => Ok(None),
+            Program::Type1(type1) => {
+                prelum_svg::woff2_face(type1, &font.name, id, space, codes)
+            }
+            Program::OpenType(_) => {
+                let Some(bytes) = entry.bytes.as_deref() else {
+                    return Ok(None);
+                };
+                let tag = bytes.get(..4).unwrap_or_default();
+                let (mime, format) = if tag == b"OTTO" {
+                    ("font/otf", "opentype")
+                } else if tag == b"\x00\x01\x00\x00" || tag == b"true" || tag == b"typ1" {
+                    ("font/ttf", "truetype")
+                } else {
+                    ("font/otf", "opentype")
+                };
+                Ok(Some(prelum_svg::Face {
+                    mime,
+                    format,
+                    data: bytes.to_vec(),
+                }))
+            }
+        }
     }
 }
 
