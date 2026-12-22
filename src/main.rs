@@ -1181,6 +1181,7 @@ impl prelum_dvi::FontTable for DviFonts<'_> {
 }
 
 #[cfg(feature = "pdf")]
+#[allow(clippy::too_many_arguments)]
 fn write_pdf(
     options: &Options,
     input: &Path,
