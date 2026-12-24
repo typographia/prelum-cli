@@ -2040,7 +2040,34 @@ fn read_named(dirs: &[PathBuf], file: &str) -> Option<Vec<u8>> {
         if let Ok(data) = std::fs::read(dir.join(file)) {
             return Some(data);
         }
+        if let Some(raw) = latin1_path(file) {
+            if let Ok(data) = std::fs::read(dir.join(raw)) {
+                return Some(data);
+            }
+        }
     }
+    None
+}
+
+/// A legacy TeX engine (pdftex/etex) stores a file name as bytes 0--255 in
+/// a `str`; on Unix that is the raw path, not its UTF-8 re-encoding.  A
+/// Unicode engine already passes a real scalar name and is found directly.
+#[cfg(unix)]
+fn latin1_path(name: &str) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    let mut bytes = Vec::with_capacity(name.len());
+    for ch in name.chars() {
+        let code = u32::from(ch);
+        if code > 0xFF {
+            return None;
+        }
+        bytes.push(code as u8);
+    }
+    Some(PathBuf::from(std::ffi::OsString::from_vec(bytes)))
+}
+
+#[cfg(not(unix))]
+fn latin1_path(_name: &str) -> Option<PathBuf> {
     None
 }
 
@@ -2091,9 +2118,7 @@ impl FileSource for Files {
         } else {
             format!("{name}.tex")
         };
-        self.dirs
-            .iter()
-            .find_map(|dir| std::fs::read(dir.join(&file)).ok())
+        read_named(&self.dirs, &file)
     }
 
     fn modified(&mut self, name: &str) -> Option<std::time::SystemTime> {
@@ -2102,12 +2127,23 @@ impl FileSource for Files {
         } else {
             format!("{name}.tex")
         };
-        self.dirs.iter().find_map(|dir| {
-            std::fs::metadata(dir.join(&file))
-                .ok()?
-                .modified()
+        for dir in &self.dirs {
+            if let Some(time) = std::fs::metadata(dir.join(&file))
                 .ok()
-        })
+                .and_then(|metadata| metadata.modified().ok())
+            {
+                return Some(time);
+            }
+            if let Some(raw) = latin1_path(&file) {
+                if let Some(time) = std::fs::metadata(dir.join(raw))
+                    .ok()
+                    .and_then(|metadata| metadata.modified().ok())
+                {
+                    return Some(time);
+                }
+            }
+        }
+        None
     }
 }
 
