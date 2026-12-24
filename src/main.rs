@@ -1057,7 +1057,7 @@ fn finish_run(
         #[cfg(feature = "pdf")]
         {
             let scene = scene_of(interpreter, inputs);
-            let map = font_map(&options.map_files);
+            let map = font_map_with_run(&options.map_files, interpreter);
             return write_pdf(
                 options,
                 path,
@@ -1076,7 +1076,7 @@ fn finish_run(
     }
 
     let scene = scene_of(interpreter, inputs);
-    let map = font_map(&options.map_files);
+    let map = font_map_with_run(&options.map_files, interpreter);
 
     let mut svg = String::new();
     let Some(fonts) = Fonts::load(&scene, dirs, &map, &options.encoding_dirs) else {
@@ -1548,6 +1548,16 @@ fn font_map(files: &[PathBuf]) -> prelum_font_tfm::Map {
             Ok(text) => map.parse(&text),
             Err(error) => eprintln!("prelum: {}: {error}", file.display()),
         }
+    }
+    map
+}
+
+/// The option maps followed by map lines the run itself added with
+/// `\pdfmapfile`/`\pdfmapline`.
+fn font_map_with_run(files: &[PathBuf], interpreter: &Interpreter) -> prelum_font_tfm::Map {
+    let mut map = font_map(files);
+    for line in interpreter.pdf_map_lines() {
+        map.parse(line);
     }
     map
 }
