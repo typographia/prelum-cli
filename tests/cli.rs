@@ -511,3 +511,37 @@ fn dvi_preamble_records_the_mag_parameter() {
     let mag = u32::from_be_bytes([dvi[10], dvi[11], dvi[12], dvi[13]]);
     assert_eq!(mag, 2000, "the DVI preamble carries eqtb \\mag");
 }
+
+#[test]
+fn a_hidden_tex_file_is_found_with_its_extension() {
+    // A name whose file part starts with a period already has an extension:
+    // TeX adds `.tex` only when `cur_ext` is empty (tex.web:10374), so
+    // `.tex` in an input directory is the file to open, not `.tex.tex`.
+    let dir = scratch("hidden-tex");
+    let inputs = dir.join("inputs");
+    std::fs::create_dir_all(&inputs).expect("an input directory");
+    std::fs::write(inputs.join(".tex"), r"\message{HIDDEN-FILE}").expect("the hidden file");
+    let tex = dir.join("doc.tex");
+    std::fs::write(
+        &tex,
+        r"\openin1 .tex \ifeof1 \message{MISSING}\else\message{FOUND}\fi \closein1 \end",
+    )
+    .expect("the document is written");
+    let out = prelum(&[
+        tex.to_str().expect("a path"),
+        "-T",
+        "dvi",
+        "--input-dir",
+        inputs.to_str().expect("a path"),
+        "--output-directory",
+        dir.to_str().expect("a path"),
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let log = std::fs::read_to_string(dir.join("doc.log")).expect("a log");
+    assert!(log.contains("FOUND"), "{log}");
+}

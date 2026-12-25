@@ -24,7 +24,7 @@ use std::process::ExitCode;
 
 use prelum_box::Node;
 use prelum_expand::eqtb::{DimenPar, IntPar};
-use prelum_expand::{DiagnosticKind, FileSource, FontSource, Interpreter, Stop};
+use prelum_expand::{DiagnosticKind, FileSource, FontSource, Interaction, Interpreter, Stop};
 use prelum_font_otf::Font as OpenType;
 use prelum_input::{
     run_to_fixed_point_memo, BytesSource, Catcode, CatcodeTable, Digest, DocumentMemo,
@@ -168,6 +168,9 @@ struct Options {
     /// said.  Building a format is the reason this exists: latex.ltx tests
     /// for it before it trusts the engine.
     ini: bool,
+    /// The interaction mode from `-interaction=<mode>`, as web2c's engines
+    /// take it.  `None` keeps TeX's default (`\errorstopmode`).
+    interaction: Option<Interaction>,
     /// What to write: the scene as SVG, or the page list as DVI.
     target: Target,
     /// Which engine to be: `pdftex` (the default) or `xetex`.
@@ -246,6 +249,7 @@ impl Options {
             format: None,
             startup: None,
             ini: false,
+            interaction: None,
             target: Target::Svg,
             personality: Personality::PdfTeX,
             pdf: PdfOptions::default(),
@@ -362,6 +366,34 @@ impl Options {
                     options.lua_replay = Some(PathBuf::from(take(args, &mut at, "--lua-replay")?));
                 }
                 "-ini" | "--ini" => options.ini = true,
+                other if is_option(other, "-interaction") => {
+                    let value = required_value(args, &mut at, other, "-interaction")?;
+                    options.interaction = Some(match value.as_str() {
+                        "batchmode" | "batch" => Interaction::Batch,
+                        "nonstopmode" | "nonstop" => Interaction::Nonstop,
+                        "scrollmode" | "scroll" => Interaction::Scroll,
+                        "errorstopmode" | "errorstop" => Interaction::ErrorStop,
+                        other => {
+                            return Err(format!(
+                                "-interaction {other} is not batchmode, nonstopmode, scrollmode or errorstopmode"
+                            ));
+                        }
+                    });
+                }
+                other if is_option(other, "--interaction") => {
+                    let value = required_value(args, &mut at, other, "--interaction")?;
+                    options.interaction = Some(match value.as_str() {
+                        "batchmode" | "batch" => Interaction::Batch,
+                        "nonstopmode" | "nonstop" => Interaction::Nonstop,
+                        "scrollmode" | "scroll" => Interaction::Scroll,
+                        "errorstopmode" | "errorstop" => Interaction::ErrorStop,
+                        other => {
+                            return Err(format!(
+                                "--interaction {other} is not batchmode, nonstopmode, scrollmode or errorstopmode"
+                            ));
+                        }
+                    });
+                }
                 "-T" => {
                     let target = take(args, &mut at, "-T")?;
                     options.target = match target.as_str() {
@@ -664,6 +696,12 @@ impl RunContext<'_> {
                 eprintln!("prelum: --lua needs a build with the `lua` feature");
                 return Err(IO);
             }
+        }
+        if let Some(mode) = self.options.interaction {
+            interpreter
+                .expander_mut()
+                .eqtb_mut()
+                .set_interaction(mode);
         }
         interpreter.set_jobname(&job_name(self.options, self.path));
         interpreter.set_file_sink(sink);
@@ -2110,36 +2148,139 @@ impl FontSource for Files {
     }
 }
 
+/// The spellings kpathsea tries for an input file: the name with `.tex`
+/// added when it has no extension, and the name without the extension; an
+/// extension other than `.tex` tries the name itself first and then with
+/// `.tex` appended.  A leading period counts as an extension, so `.tex`
+/// names that file and not `.tex.tex` (tex.web:10374, kpathsea's
+/// `kpathsea_find_file`).
+fn tex_candidates(name: &str) -> Vec<String> {
+    let file = name.rsplit(['/', '\\', ':']).next().unwrap_or(name);
+    if !file.contains('.') {
+        vec![prelum_expand::tex_file_name(name), name.to_string()]
+    } else if file.ends_with(".tex") {
+        vec![name.to_string()]
+    } else {
+        vec![name.to_string(), format!("{name}.tex")]
+    }
+}
+
+/// Whether kpathsea treats a name as absolute or explicitly relative
+/// (`absolute.c`): a leading `/`, a drive/UNC prefix, or `./` / `../`.
+/// Those bypass the search path; `sub/file.sty` stays a search-path item.
+fn is_explicit_path(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.first() == Some(&b'/') {
+        return true;
+    }
+    if name.starts_with("./") || name.starts_with("../") {
+        return true;
+    }
+    if name.starts_with("\\\\") {
+        return true;
+    }
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+/// The first candidate `name` that exists, with its bytes and the candidate
+/// name the engine traces.
+fn resolve_named(dirs: &[PathBuf], name: &str) -> Option<(String, Vec<u8>)> {
+    let explicit = is_explicit_path(name);
+    for candidate in tex_candidates(name) {
+        if explicit {
+            if let Ok(data) = std::fs::read(&candidate) {
+                return Some((candidate, data));
+            }
+            if let Some(raw) = latin1_path(&candidate) {
+                if let Ok(data) = std::fs::read(raw) {
+                    return Some((candidate, data));
+                }
+            }
+            continue;
+        }
+        for dir in dirs {
+            if let Ok(data) = std::fs::read(dir.join(&candidate)) {
+                return Some((candidate, data));
+            }
+            if let Some(raw) = latin1_path(&candidate) {
+                if let Ok(data) = std::fs::read(dir.join(raw)) {
+                    return Some((candidate, data));
+                }
+            }
+        }
+    }
+    None
+}
+
 impl FileSource for Files {
     fn read(&mut self, name: &str) -> Option<Vec<u8>> {
-        // TeX appends `.tex` when the name has no extension of its own.
-        let file = if Path::new(name).extension().is_some() {
-            name.to_string()
-        } else {
-            format!("{name}.tex")
-        };
-        read_named(&self.dirs, &file)
+        resolve_named(&self.dirs, name).map(|(_, bytes)| bytes)
+    }
+
+    fn read_resolved(&mut self, name: &str) -> Option<(String, Vec<u8>)> {
+        resolve_named(&self.dirs, name)
+    }
+
+    fn pipe(&mut self, command: &str) -> Option<Vec<u8>> {
+        #[cfg(unix)]
+        {
+            let mut paths = vec![String::from(".")];
+            for directory in &self.dirs {
+                let text = directory.to_string_lossy();
+                if text != "." && !paths.iter().any(|path| path == &text) {
+                    paths.push(text.into_owned());
+                }
+            }
+            let texinputs = paths.join(":");
+            let output = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(command)
+                .env("TEXINPUTS", texinputs)
+                .output()
+                .ok()?;
+            Some(output.stdout)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = command;
+            None
+        }
     }
 
     fn modified(&mut self, name: &str) -> Option<std::time::SystemTime> {
-        let file = if Path::new(name).extension().is_some() {
-            name.to_string()
-        } else {
-            format!("{name}.tex")
-        };
-        for dir in &self.dirs {
-            if let Some(time) = std::fs::metadata(dir.join(&file))
-                .ok()
-                .and_then(|metadata| metadata.modified().ok())
-            {
-                return Some(time);
-            }
-            if let Some(raw) = latin1_path(&file) {
-                if let Some(time) = std::fs::metadata(dir.join(raw))
+        let explicit = is_explicit_path(name);
+        for candidate in tex_candidates(name) {
+            if explicit {
+                if let Some(time) = std::fs::metadata(&candidate)
                     .ok()
                     .and_then(|metadata| metadata.modified().ok())
                 {
                     return Some(time);
+                }
+                if let Some(raw) = latin1_path(&candidate) {
+                    if let Some(time) = std::fs::metadata(raw)
+                        .ok()
+                        .and_then(|metadata| metadata.modified().ok())
+                    {
+                        return Some(time);
+                    }
+                }
+                continue;
+            }
+            for dir in &self.dirs {
+                if let Some(time) = std::fs::metadata(dir.join(&candidate))
+                    .ok()
+                    .and_then(|metadata| metadata.modified().ok())
+                {
+                    return Some(time);
+                }
+                if let Some(raw) = latin1_path(&candidate) {
+                    if let Some(time) = std::fs::metadata(dir.join(raw))
+                        .ok()
+                        .and_then(|metadata| metadata.modified().ok())
+                    {
+                        return Some(time);
+                    }
                 }
             }
         }
