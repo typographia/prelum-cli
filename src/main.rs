@@ -1606,6 +1606,10 @@ struct Resolved {
     name: Box<[u8]>,
     file: String,
     encoding: Option<Vec<Option<Box<[u8]>>>>,
+    /// pdfTeX map's `SlantFont` shear (0 when absent).
+    slant: f64,
+    /// pdfTeX map's `ExtendFont` scale (1 when absent).
+    extend: f64,
     /// A virtual font: the program lives in its base fonts, and `file` is
     /// empty.
     virtual_font: Option<prelum_font_tfm::vf::VirtualFont>,
@@ -1644,6 +1648,8 @@ fn resolve(
                     name: font.name.clone(),
                     file,
                     encoding: None,
+                    slant: 0.0,
+                    extend: 1.0,
                     virtual_font: None,
                     space,
                 });
@@ -1660,6 +1666,8 @@ fn resolve(
                     name: font.name.clone(),
                     file: String::new(),
                     encoding: None,
+                    slant: 0.0,
+                    extend: 1.0,
                     virtual_font: Some(vf.clone()),
                     space,
                 });
@@ -1697,6 +1705,7 @@ fn entry(
         Some(found) => found.file.clone(),
         None => format!("{}.pfb", String::from_utf8_lossy(name)),
     };
+    let (slant, extend) = found.map_or((0.0, 1.0), |found| (found.slant, found.extend));
     let encoding = found
         .and_then(|found| found.encoding.as_deref())
         .map(|name| {
@@ -1714,6 +1723,8 @@ fn entry(
         name: name.to_vec().into_boxed_slice(),
         file,
         encoding,
+        slant,
+        extend,
         virtual_font: None,
         space,
     }
@@ -1767,6 +1778,12 @@ struct FontEntry {
     /// Whether a glyph's code is a TFM code or an OpenType glyph id, which
     /// is what `--outlines` needs when there is no encoding to map it.
     space: CodeSpace,
+    /// pdfTeX map's `SlantFont` shear (0 when absent).
+    #[cfg_attr(not(feature = "pdf"), allow(dead_code))]
+    slant: f64,
+    /// pdfTeX map's `ExtendFont` scale (1 when absent).
+    #[cfg_attr(not(feature = "pdf"), allow(dead_code))]
+    extend: f64,
 }
 
 /// The two outline formats the driver can read.
@@ -1804,6 +1821,8 @@ impl Fonts {
                     encoding: None,
                     bytes: None,
                     space: resolved.space,
+                    slant: 0.0,
+                    extend: 1.0,
                 });
                 continue;
             }
@@ -1839,6 +1858,8 @@ impl Fonts {
                 encoding: resolved.encoding,
                 bytes,
                 space: resolved.space,
+                slant: resolved.slant,
+                extend: resolved.extend,
             });
         }
         Some(fonts)
@@ -1999,6 +2020,14 @@ impl prelum_pdf::Fonts for Fonts {
             data,
             encoding: Some(type1.encoding()),
         })
+    }
+
+    fn type1_transform(&self, font: &Font) -> Option<(f64, f64)> {
+        let entry = self
+            .fonts
+            .iter()
+            .find(|entry| entry.name.as_ref() == font.name.as_ref())?;
+        (entry.slant != 0.0 || entry.extend != 1.0).then_some((entry.slant, entry.extend))
     }
 
     fn type1_width(&self, font: &Font, code: u32) -> Option<f64> {
