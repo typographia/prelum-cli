@@ -690,6 +690,7 @@ impl RunContext<'_> {
                     .as_deref()
                     .map(replay_reads)
                     .unwrap_or_default(),
+                self.options.ini,
             )));
             #[cfg(not(feature = "lua"))]
             {
@@ -2327,6 +2328,7 @@ mod cli_lua_host {
     use prelum_expand::eqtb::{
         Code, Glue, ATTRIBUTE_BASE, REGISTERS, UNUSED_ATTRIBUTE,
     };
+    use prelum_input::Catcode;
     use prelum_expand::{LuaHostChanges, LuaHostSnapshot, Meaning};
     use prelum_lua::{
         GlueSpec, Host, PdfValue, TexKind, TexRegister, TexValue, TokenData, TokenScanRequest,
@@ -2336,13 +2338,11 @@ mod cli_lua_host {
     #[derive(Clone, Copy, Debug)]
     pub(super) struct HostToken {
         pub(super) meaning: Meaning,
-        pub(super) lua_call: Option<(i32, i32, bool)>,
     }
 
     #[derive(Default)]
     pub(super) struct HostState {
-        pub(super) hashtokens: Vec<String>,
-        pub(super) tokens: BTreeMap<String, HostToken>,
+        pub(super) snapshot_tokens: Vec<(Rc<[u8]>, Meaning)>,
         pub(super) counts: BTreeMap<u16, i32>,
         pub(super) attributes: BTreeMap<u16, i32>,
         pub(super) dimens: BTreeMap<u16, i32>,
@@ -2384,18 +2384,15 @@ mod cli_lua_host {
         prelum_lua::token_command_id(name).unwrap_or(133)
     }
 
-    fn token_data(name: &str, token: HostToken) -> TokenData {
-        if let Some((command, index, protected)) = token.lua_call {
-            return TokenData {
-                command,
-                index,
-                mode: index,
-                csname: Some(name.to_string()),
-                active: false,
-                protected,
-            };
-        }
+    pub(super) fn token_data(name: &str, token: HostToken) -> TokenData {
         let meaning = token.meaning;
+        let protected = matches!(
+            meaning,
+            Meaning::LuaCall {
+                expandable: false,
+                ..
+            }
+        );
         let (command, index, mode) = match meaning {
             Meaning::Undefined => (command_id("undefined_cs"), -1, 0),
             Meaning::Relax => (command_id("relax"), 0, 0),
@@ -2459,6 +2456,14 @@ mod cli_lua_host {
             Meaning::DimenPar(_) => (command_id("assign_dimen"), 0, 0),
             Meaning::GluePar(_) => (command_id("assign_glue"), 0, 0),
             Meaning::ToksPar(_) => (command_id("assign_toks"), 0, 0),
+            Meaning::LuaCall { id, expandable } => {
+                let command = if expandable {
+                    command_id("lua_expandable_call")
+                } else {
+                    command_id("lua_call")
+                };
+                (command, id, id)
+            }
         };
         TokenData {
             command,
@@ -2466,72 +2471,90 @@ mod cli_lua_host {
             mode,
             csname: Some(name.to_string()),
             active: false,
-            protected: false,
+            protected,
         }
     }
 
+    fn pushed_token(token: &TokenData) -> Option<prelum_expand::LuaPushToken> {
+        if let Some(name) = &token.csname {
+            return Some(prelum_expand::LuaPushToken::Cs {
+                name: name.clone(),
+                active: token.active,
+            });
+        }
+        if let Ok(command) = u8::try_from(token.command) {
+            if let Some(cat) = Catcode::from_u8(command) {
+                if let Some(ch) = u32::try_from(token.index)
+                    .ok()
+                    .and_then(char::from_u32)
+                {
+                    return Some(prelum_expand::LuaPushToken::Char {
+                        ch,
+                        cat: cat.as_u8(),
+                    });
+                }
+            }
+        }
+        None
+    }
+
     impl HostState {
-        pub(super) fn from_snapshot(snapshot: &LuaHostSnapshot) -> HostState {
+        pub(super) fn from_snapshot(snapshot: LuaHostSnapshot) -> HostState {
             let mut state = HostState {
-                hashtokens: snapshot.hashtokens.clone(),
+                snapshot_tokens: snapshot.tokens,
                 ..HostState::default()
             };
-            for (name, meaning) in &snapshot.tokens {
-                state.tokens.insert(
-                    name.clone(),
-                    HostToken {
-                        meaning: *meaning,
-                        lua_call: None,
-                    },
-                );
-            }
-            state.counts = snapshot
-                .counts
-                .iter()
-                .map(|&(index, value)| (index, value))
-                .collect();
-            state.attributes = snapshot
-                .attributes
-                .iter()
-                .map(|&(index, value)| (index, value))
-                .collect();
-            state.dimens = snapshot
-                .dimens
-                .iter()
-                .map(|&(index, value)| (index, value))
-                .collect();
+            state.counts = snapshot.counts.into_iter().collect();
+            state.attributes = snapshot.attributes.into_iter().collect();
+            state.dimens = snapshot.dimens.into_iter().collect();
             state.skips = snapshot
                 .skips
-                .iter()
-                .map(|&(index, value)| (index, glue_spec(value)))
+                .into_iter()
+                .map(|(index, value)| (index, glue_spec(value)))
                 .collect();
             state.mu_skips = snapshot
                 .mu_skips
-                .iter()
-                .map(|&(index, value)| (index, glue_spec(value)))
+                .into_iter()
+                .map(|(index, value)| (index, glue_spec(value)))
                 .collect();
-            state.catcodes = snapshot.catcodes.clone();
-            state.lower = snapshot.lower.clone();
-            state.upper = snapshot.upper.clone();
-            state.sfcode = snapshot.sfcode.clone();
-            state.mathcode = snapshot.mathcode.clone();
-            state.delcode = snapshot.delcode.clone();
-            state.int_pars = snapshot
-                .int_pars
-                .iter()
-                .cloned()
-                .collect();
-            state.dimen_pars = snapshot
-                .dimen_pars
-                .iter()
-                .cloned()
-                .collect();
+            state.catcodes = snapshot.catcodes;
+            state.lower = snapshot.lower;
+            state.upper = snapshot.upper;
+            state.sfcode = snapshot.sfcode;
+            state.mathcode = snapshot.mathcode;
+            state.delcode = snapshot.delcode;
+            state.int_pars = snapshot.int_pars.into_iter().collect();
+            state.dimen_pars = snapshot.dimen_pars.into_iter().collect();
             state.glue_pars = snapshot
                 .glue_pars
-                .iter()
-                .map(|(name, glue)| (name.clone(), glue_spec(*glue)))
+                .into_iter()
+                .map(|(name, glue)| (name, glue_spec(glue)))
                 .collect();
             state
+        }
+
+        /// The current meaning of a name: the latest change in this chunk,
+        /// else the snapshot entry.
+        fn lookup_meaning(&self, name: &str) -> Option<Meaning> {
+            for (entry, meaning, _) in self.changes.tokens.iter().rev() {
+                if entry == name {
+                    return Some(*meaning);
+                }
+            }
+            let bytes = name.as_bytes();
+            for (entry, meaning) in &self.snapshot_tokens {
+                if entry.as_ref() == bytes {
+                    return Some(*meaning);
+                }
+            }
+            None
+        }
+
+        fn hashtokens(&self) -> Vec<String> {
+            self.snapshot_tokens
+                .iter()
+                .map(|(name, _)| String::from_utf8_lossy(name).into_owned())
+                .collect()
         }
 
         fn resolve_index(&self, kind: TexKind, register: &TexRegister) -> Result<u16, String> {
@@ -2544,10 +2567,10 @@ mod cli_lua_host {
                     Ok(index)
                 }
                 TexRegister::Name(name) => {
-                    let Some(token) = self.tokens.get(name) else {
+                    let Some(meaning) = self.lookup_meaning(name) else {
                         return Err(format!("{} register '{name}' is undefined", kind.name()));
                     };
-                    match (kind, token.meaning) {
+                    match (kind, meaning) {
                         (TexKind::Count, Meaning::Count(index)) if index < ATTRIBUTE_BASE => {
                             Ok(index)
                         }
@@ -2793,7 +2816,7 @@ mod cli_lua_host {
         }
 
         fn tex_hashtokens(&mut self) -> Result<Vec<String>, String> {
-            Ok(self.state.borrow().hashtokens.clone())
+            Ok(self.state.borrow().hashtokens())
         }
 
         fn tex_get_local_level(&mut self) -> Result<i64, String> {
@@ -2811,10 +2834,8 @@ mod cli_lua_host {
         fn token_lookup(&mut self, name: &str) -> Result<Option<TokenData>, String> {
             let state = self.state.borrow();
             Ok(state
-                .tokens
-                .get(name)
-                .copied()
-                .map(|token| token_data(name, token)))
+                .lookup_meaning(name)
+                .map(|meaning| token_data(name, HostToken { meaning })))
         }
 
         fn token_set_char(
@@ -2832,13 +2853,6 @@ mod cli_lua_host {
                 .unwrap_or('\0');
             let meaning = Meaning::Char(ch);
             let mut state = self.state.borrow_mut();
-            state.tokens.insert(
-                name.to_string(),
-                HostToken {
-                    meaning,
-                    lua_call: None,
-                },
-            );
             state.changes.tokens.push((name.to_string(), meaning, global));
             Ok(())
         }
@@ -2847,43 +2861,42 @@ mod cli_lua_host {
             &mut self,
             name: &str,
             index: i64,
-            _global: bool,
+            global: bool,
             protected: bool,
         ) -> Result<(), String> {
-            let command = if protected {
-                command_id("lua_call")
-            } else {
-                command_id("lua_expandable_call")
+            let id = i32::try_from(index).map_err(|_| "luacall: invalid number".to_string())?;
+            let meaning = Meaning::LuaCall {
+                id,
+                expandable: !protected,
             };
-            let index = index as i32;
             let mut state = self.state.borrow_mut();
-            let meaning = state
-                .tokens
-                .get(name)
-                .map(|token| token.meaning)
-                .unwrap_or(Meaning::Undefined);
-            state.tokens.insert(
-                name.to_string(),
-                HostToken {
-                    meaning,
-                    lua_call: Some((command, index, protected)),
-                },
-            );
+            state.changes.tokens.push((name.to_string(), meaning, global));
             Ok(())
         }
 
         fn token_is_defined(&mut self, name: &str, global: bool) -> Result<bool, String> {
             let state = self.state.borrow();
-            let Some(token) = state.tokens.get(name) else {
+            let Some(meaning) = state.lookup_meaning(name) else {
                 return Ok(false);
             };
             if global {
                 return Ok(true);
             }
-            Ok(token.lua_call.is_some() || token.meaning != Meaning::Undefined)
+            Ok(meaning != Meaning::Undefined)
         }
 
-        fn token_put_next(&mut self, _tokens: &[TokenData]) -> Result<(), String> {
+        fn token_put_next(&mut self, tokens: &[TokenData]) -> Result<(), String> {
+            let batch: Vec<prelum_expand::LuaPushToken> = tokens
+                .iter()
+                .filter_map(pushed_token)
+                .collect();
+            if !batch.is_empty() {
+                self.state
+                    .borrow_mut()
+                    .changes
+                    .pushed_tokens
+                    .push(batch);
+            }
             Ok(())
         }
 
@@ -2913,14 +2926,21 @@ struct LuaHook {
 
 #[cfg(feature = "lua")]
 impl LuaHook {
-    fn new(inputs: &[std::path::PathBuf], replay: Vec<(String, Option<String>)>) -> LuaHook {
+    fn new(
+        inputs: &[std::path::PathBuf],
+        replay: Vec<(String, Option<String>)>,
+        ini: bool,
+    ) -> LuaHook {
         let host = std::rc::Rc::new(std::cell::RefCell::new(cli_lua_host::HostState::default()));
-        let lua = prelum_lua::Lua::with_roots_and_host(
+        let mut lua = prelum_lua::Lua::with_roots_and_host(
             inputs,
             Box::new(cli_lua_host::CliLuaHost {
                 state: std::rc::Rc::clone(&host),
             }),
         );
+        if ini {
+            lua.set_ini_version(true);
+        }
         LuaHook { lua, host, replay }
     }
 }
@@ -2946,7 +2966,7 @@ fn replay_reads(path: &std::path::Path) -> Vec<(String, Option<String>)> {
 
 #[cfg(feature = "lua")]
 impl prelum_expand::LuaSource for LuaHook {
-    fn prime(&mut self, input: &prelum_expand::LuaInput) {
+    fn prime(&self, input: &prelum_expand::LuaInput) {
         // A replay is the host's business: the engine says what it knows (the
         // token registers), and the host adds the recorded machine facts.
         let mut reads = input.reads.clone();
@@ -2957,60 +2977,205 @@ impl prelum_expand::LuaSource for LuaHook {
         });
     }
 
-    fn prime_host(&mut self, snapshot: &prelum_expand::LuaHostSnapshot) {
+    fn prime_host(&self, snapshot: prelum_expand::LuaHostSnapshot) {
         *self.host.borrow_mut() = cli_lua_host::HostState::from_snapshot(snapshot);
     }
 
-    fn take_host_changes(&mut self) -> prelum_expand::LuaHostChanges {
-        std::mem::take(&mut self.host.borrow_mut().changes)
+    fn take_host_changes(&self) -> prelum_expand::LuaHostChanges {
+        let mut state = self.host.borrow_mut();
+        std::mem::take(&mut state.changes)
     }
 
-    fn run(&mut self, code: &[u8]) -> Result<prelum_expand::LuaOutput, String> {
+    fn run(&self, code: &[u8]) -> Result<prelum_expand::LuaOutput, String> {
         // A chunk is source text, and Lua's own scanner is UTF-8; the bytes
         // the document wrote are not, in general.
         let code = std::str::from_utf8(code)
             .map_err(|_| "the chunk is not valid UTF-8".to_string())?;
         let output = self.lua.run(code).map_err(|error| error.to_string())?;
-        Ok(prelum_expand::LuaOutput {
-            chunks: output
-                .chunks
-                .into_iter()
-                .map(|chunk| prelum_expand::LuaChunk {
-                    text: chunk.text,
-                    other: chunk.other,
-                    destination: match chunk.destination {
-                        prelum_lua::ChunkDestination::Input => {
-                            prelum_expand::ChunkDestination::Input
-                        }
-                        prelum_lua::ChunkDestination::Transcript => {
-                            prelum_expand::ChunkDestination::Transcript
-                        }
-                    },
-                })
-                .collect(),
-            primitives: output.primitives,
-            toks: output.toks,
-            reads: output.reads,
-            boxes: output
-                .boxes
-                .into_iter()
-                .map(|moved| match moved {
-                    prelum_lua::BoxMove::Read { register, handle } => {
-                        prelum_expand::BoxMove::Read { register, handle }
-                    }
-                    prelum_lua::BoxMove::Copy { from, to } => {
-                        prelum_expand::BoxMove::Copy { from, to }
-                    }
-                    prelum_lua::BoxMove::Write { register, handle } => {
-                        prelum_expand::BoxMove::Write { register, handle }
-                    }
-                    prelum_lua::BoxMove::Clear { register } => {
-                        prelum_expand::BoxMove::Clear { register }
-                    }
-                })
-                .collect(),
-        })
+        Ok(convert_lua_output(output))
     }
+
+    fn run_with_scan(
+        &self,
+        code: &[u8],
+        scanner: &mut dyn FnMut(
+            &prelum_expand::LuaScanRequest,
+        ) -> Result<prelum_expand::LuaScanValue, String>,
+    ) -> Result<prelum_expand::LuaOutput, String> {
+        let code = std::str::from_utf8(code)
+            .map_err(|_| "the chunk is not valid UTF-8".to_string())?;
+        let host = std::rc::Rc::clone(&self.host);
+        let output = self
+            .lua
+            .run_with_scanner(code, &mut |request| {
+                flush_pushed_tokens(&host, scanner)?;
+                let request = map_lua_scan_request(request)?;
+                let value = scanner(&request)?;
+                map_lua_scan_value(value)
+            })
+            .map_err(|error| error.to_string())?;
+        Ok(convert_lua_output(output))
+    }
+
+    fn run_function_with_scan(
+        &self,
+        id: i32,
+        bytecode: bool,
+        scanner: &mut dyn FnMut(
+            &prelum_expand::LuaScanRequest,
+        ) -> Result<prelum_expand::LuaScanValue, String>,
+    ) -> Result<prelum_expand::LuaOutput, String> {
+        let host = std::rc::Rc::clone(&self.host);
+        let output = self
+            .lua
+            .run_function_with_scanner(id, bytecode, &mut |request| {
+                flush_pushed_tokens(&host, scanner)?;
+                let request = map_lua_scan_request(request)?;
+                let value = scanner(&request)?;
+                map_lua_scan_value(value)
+            })
+            .map_err(|error| error.to_string())?;
+        Ok(convert_lua_output(output))
+    }
+}
+
+#[cfg(feature = "lua")]
+fn flush_pushed_tokens(
+    host: &std::rc::Rc<std::cell::RefCell<cli_lua_host::HostState>>,
+    scanner: &mut dyn FnMut(
+        &prelum_expand::LuaScanRequest,
+    ) -> Result<prelum_expand::LuaScanValue, String>,
+) -> Result<(), String> {
+    let batches = {
+        let mut state = host.borrow_mut();
+        if state.changes.pushed_tokens.is_empty() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut state.changes.pushed_tokens)
+        }
+    };
+    if !batches.is_empty() {
+        scanner(&prelum_expand::LuaScanRequest::Insert(batches))?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "lua")]
+fn convert_lua_output(output: prelum_lua::Output) -> prelum_expand::LuaOutput {
+    prelum_expand::LuaOutput {
+        chunks: output
+            .chunks
+            .into_iter()
+            .map(|chunk| prelum_expand::LuaChunk {
+                text: chunk.text,
+                other: chunk.other,
+                catcode: chunk.catcode,
+                destination: match chunk.destination {
+                    prelum_lua::ChunkDestination::Input => {
+                        prelum_expand::ChunkDestination::Input
+                    }
+                    prelum_lua::ChunkDestination::Transcript => {
+                        prelum_expand::ChunkDestination::Transcript
+                    }
+                },
+            })
+            .collect(),
+        primitives: output.primitives,
+        toks: output.toks,
+        reads: output.reads,
+        boxes: output
+            .boxes
+            .into_iter()
+            .map(|moved| match moved {
+                prelum_lua::BoxMove::Read { register, handle } => {
+                    prelum_expand::BoxMove::Read { register, handle }
+                }
+                prelum_lua::BoxMove::Copy { from, to } => {
+                    prelum_expand::BoxMove::Copy { from, to }
+                }
+                prelum_lua::BoxMove::Write { register, handle } => {
+                    prelum_expand::BoxMove::Write { register, handle }
+                }
+                prelum_lua::BoxMove::Clear { register } => {
+                    prelum_expand::BoxMove::Clear { register }
+                }
+            })
+            .collect(),
+    }
+}
+
+#[cfg(feature = "lua")]
+fn map_lua_scan_request(
+    request: &prelum_lua::TokenScanRequest,
+) -> Result<prelum_expand::LuaScanRequest, String> {
+    use prelum_expand::LuaScanRequest as Out;
+    use prelum_lua::TokenScanRequest as In;
+    Ok(match request {
+        In::Keyword {
+            text,
+            case_sensitive,
+        } => Out::Keyword {
+            text: text.clone(),
+            case_sensitive: *case_sensitive,
+        },
+        In::Int => Out::Int,
+        In::String => Out::String,
+        In::Argument { expand } => Out::Argument { expand: *expand },
+        In::Next => Out::Next,
+        In::Token => Out::Token,
+        In::Word => Out::Word,
+        In::CsName => Out::CsName,
+        other => {
+            return Err(format!(
+                "prelum-lua: {} requires a host hook",
+                other.name()
+            ))
+        }
+    })
+}
+
+#[cfg(feature = "lua")]
+fn map_lua_scan_value(
+    value: prelum_expand::LuaScanValue,
+) -> Result<prelum_lua::TokenScanValue, String> {
+    use prelum_expand::{LuaScanValue as In, LuaScannedToken};
+    use prelum_lua::{TokenData, TokenScanValue as Out};
+    Ok(match value {
+        In::Nil => Out::Nil,
+        In::Bool(flag) => Out::Bool(flag),
+        In::Int(number) => Out::Int(number),
+        In::String(bytes) => Out::String(bytes),
+        In::Token(token) => Out::Token(match token {
+            LuaScannedToken::Char { ch, cat } => TokenData {
+                command: i32::from(cat),
+                index: ch as i32,
+                mode: ch as i32,
+                csname: None,
+                active: cat == 13,
+                protected: false,
+            },
+            LuaScannedToken::Cs { name, meaning } => cli_lua_host::token_data(
+                &name,
+                cli_lua_host::HostToken { meaning },
+            ),
+            LuaScannedToken::Param(n) => TokenData {
+                command: prelum_lua::token_command_id("mac_param").unwrap_or(133),
+                index: i32::from(n),
+                mode: i32::from(n),
+                csname: None,
+                active: false,
+                protected: false,
+            },
+            LuaScannedToken::DontExpand => TokenData {
+                command: prelum_lua::token_command_id("dont_expand").unwrap_or(133),
+                index: 0,
+                mode: 0,
+                csname: None,
+                active: false,
+                protected: false,
+            },
+        }),
+    })
 }
 
 fn usage() {
