@@ -611,7 +611,9 @@ fn compile(options: &Options) -> u8 {
     };
     match options.fixed_point {
         None => match run.run_pass() {
-            Ok(pass) => finish_run(options, &path, &dirs, &inputs, &pass.interpreter, pass.stop),
+            Ok(mut pass) => {
+                finish_run(options, &path, &dirs, &inputs, &mut pass.interpreter, pass.stop)
+            }
             Err(code) => code,
         },
         Some(budget) => compile_fixed_point(&run, budget),
@@ -1028,7 +1030,7 @@ fn compile_fixed_point(run: &RunContext<'_>, budget: usize) -> u8 {
     let passes = match round {
         RoundStop::Stable { passes, .. } | RoundStop::Unsettled { passes, .. } => passes,
     };
-    let Some(pass) = results.remove(&round.digest()) else {
+    let Some(mut pass) = results.remove(&round.digest()) else {
         eprintln!("prelum: the final fixed-point pass result is missing");
         return IO;
     };
@@ -1064,7 +1066,7 @@ fn compile_fixed_point(run: &RunContext<'_>, budget: usize) -> u8 {
         run.path,
         run.dirs,
         run.inputs,
-        &pass.interpreter,
+        &mut pass.interpreter,
         pass.stop,
     );
     if pass.stop == Stop::EndOfInput && !settled && outcome == OK {
@@ -1080,7 +1082,7 @@ fn finish_run(
     path: &Path,
     dirs: &[PathBuf],
     inputs: &[PathBuf],
-    interpreter: &Interpreter,
+    interpreter: &mut Interpreter,
     stop: Stop,
 ) -> u8 {
     // `\dump` ends the run so that the host can write the tables
@@ -1106,7 +1108,7 @@ fn finish_run(
                 dirs,
                 &map,
                 &options.encoding_dirs,
-                interpreter,
+                &*interpreter,
                 stop,
             );
         }
@@ -1336,11 +1338,14 @@ fn write_pdf(
 }
 
 /// \shipout to DVI or XDV: the page list, not the scene.
-fn write_dvi(options: &Options, input: &Path, interpreter: &Interpreter, stop: Stop) -> u8 {
+fn write_dvi(options: &Options, input: &Path, interpreter: &mut Interpreter, stop: Stop) -> u8 {
     let (format, extension) = match options.target {
         Target::Xdv => (prelum_dvi::DviFormat::Xdv, "xdv"),
         _ => (prelum_dvi::DviFormat::Dvi, "dvi"),
     };
+    if !interpreter.pages().is_empty() {
+        interpreter.expander_mut().prepare_mag();
+    }
     let eqtb = interpreter.expander().eqtb();
     // Every shipped page, hbox or vbox: `ship_out` takes either
     // (tex.web:12738), so filtering to vboxes would drop `\shipout\hbox{x}`.
