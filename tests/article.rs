@@ -25,6 +25,8 @@ const INPUTS: &[&str] = &[
     "tex/latex/l3backend",
     "tex/generic/unicode-data",
     "tex/generic/hyphen",
+    // `glyphtounicode.tex`, loaded by latex.ltx when \pdfglyphtounicode exists.
+    "tex/generic/pdftex",
     // The colour package, which picks its driver through color.cfg.
     "tex/latex/graphics",
     "tex/latex/graphics-cfg",
