@@ -675,9 +675,11 @@ impl RunContext<'_> {
         };
         interpreter.set_font_source(Box::new(Files {
             dirs: self.dirs.to_vec(),
+            named_fonts: None,
         }));
         interpreter.set_file_source(Box::new(Files {
             dirs: self.inputs.to_vec(),
+            named_fonts: None,
         }));
         // `\directlua` is LuaTeX's, and a pdfTeX run leaves it undefined --
         // `latex.ltx` tells the engines apart by that test.  `--lua` defines it
@@ -2171,9 +2173,19 @@ impl prelum_expand::FileSink for Output {
     }
 }
 
+/// One installed OpenType face discovered by `\font\x=name:...`.
+#[derive(Clone, Debug)]
+struct NamedFont {
+    path: PathBuf,
+    family: String,
+    typographic_family: Option<String>,
+    subfamily: String,
+}
+
 /// The metric files, by name.
 struct Files {
     dirs: Vec<PathBuf>,
+    named_fonts: Option<Vec<NamedFont>>,
 }
 
 impl FontSource for Files {
@@ -2188,6 +2200,175 @@ impl FontSource for Files {
         }
         read(&self.dirs, name, "tfm")
     }
+
+    /// Resolve a LuaTeX `name:` family through the OpenType `name` tables
+    /// of the fonts in the search path.  Style suffixes are fontspec's
+    /// `B`, `I` and `BI`; the 10-point optical size of the Latin Modern
+    /// families is preferred, which is the face luaotfload picks at 10pt.
+    fn read_named_font(&mut self, family: &str, style: Option<&str>) -> Option<Vec<u8>> {
+        if self.named_fonts.is_none() {
+            self.named_fonts = Some(scan_named_fonts(&self.dirs));
+        }
+        let style = style.unwrap_or("");
+        let want_bold = style.contains('B') || style.eq_ignore_ascii_case("bold");
+        let want_italic = style.contains('I') || style.eq_ignore_ascii_case("italic");
+        let mut best: Option<(usize, &PathBuf)> = None;
+        for font in self.named_fonts.as_ref()? {
+            let family_matches = font.family.eq_ignore_ascii_case(family)
+                || font
+                    .typographic_family
+                    .as_deref()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(family));
+            if !family_matches {
+                continue;
+            }
+            let sub = font.subfamily.to_ascii_lowercase();
+            let bold = sub.contains("bold");
+            let italic = sub.contains("italic") || sub.contains("oblique");
+            if bold != want_bold || italic != want_italic {
+                continue;
+            }
+            let file = font
+                .path
+                .file_name()
+                .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+            let rank = usize::from(!file.contains("10"));
+            let better = match best {
+                Some((best_rank, _)) => rank < best_rank,
+                None => true,
+            };
+            if better {
+                best = Some((rank, &font.path));
+            }
+        }
+        std::fs::read(best?.1).ok()
+    }
+}
+
+/// Scan the search path's OpenType fonts and their family/subfamily names.
+fn scan_named_fonts(dirs: &[PathBuf]) -> Vec<NamedFont> {
+    let mut seen = std::collections::HashSet::new();
+    let mut fonts = Vec::new();
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let extension = path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .map(str::to_ascii_lowercase);
+            if !matches!(extension.as_deref(), Some("otf" | "ttf")) {
+                continue;
+            }
+            if !seen.insert(path.clone()) {
+                continue;
+            }
+            let Ok(data) = std::fs::read(&path) else {
+                continue;
+            };
+            let Some(names) = font_name_table(&data) else {
+                continue;
+            };
+            let Some(family) = names.family else {
+                continue;
+            };
+            fonts.push(NamedFont {
+                path,
+                family,
+                typographic_family: names.typographic_family,
+                subfamily: names.subfamily.unwrap_or_default(),
+            });
+        }
+    }
+    fonts.sort_by(|a, b| a.path.cmp(&b.path));
+    fonts
+}
+
+struct FontNames {
+    family: Option<String>,
+    subfamily: Option<String>,
+    typographic_family: Option<String>,
+}
+
+/// Read name IDs 1, 2 and 16 from an sfnt `name` table.
+fn font_name_table(data: &[u8]) -> Option<FontNames> {
+    if data.len() < 12 {
+        return None;
+    }
+    let count = usize::from(u16::from_be_bytes([data[4], data[5]]));
+    let mut table = None;
+    for index in 0..count {
+        let record = 12 + index * 16;
+        if record + 16 > data.len() {
+            break;
+        }
+        if &data[record..record + 4] == b"name" {
+            let offset = u32::from_be_bytes(data[record + 8..record + 12].try_into().ok()?) as usize;
+            let length =
+                u32::from_be_bytes(data[record + 12..record + 16].try_into().ok()?) as usize;
+            table = data.get(offset..offset.checked_add(length)?);
+            break;
+        }
+    }
+    let table = table?;
+    if table.len() < 6 {
+        return None;
+    }
+    let count = usize::from(u16::from_be_bytes([table[2], table[3]]));
+    let strings = usize::from(u16::from_be_bytes([table[4], table[5]]));
+    let mut names = FontNames {
+        family: None,
+        subfamily: None,
+        typographic_family: None,
+    };
+    for index in 0..count {
+        let record = 6 + index * 12;
+        if record + 12 > table.len() {
+            break;
+        }
+        let platform = u16::from_be_bytes([table[record], table[record + 1]]);
+        let language = u16::from_be_bytes([table[record + 4], table[record + 5]]);
+        let name_id = u16::from_be_bytes([table[record + 6], table[record + 7]]);
+        let length = usize::from(u16::from_be_bytes([table[record + 8], table[record + 9]]));
+        let offset = usize::from(u16::from_be_bytes([table[record + 10], table[record + 11]]));
+        let Some(start) = strings.checked_add(offset) else {
+            continue;
+        };
+        let Some(bytes) = table.get(start..start.checked_add(length)?) else {
+            continue;
+        };
+        let value = match platform {
+            3 | 0 => decode_utf16_be(bytes),
+            1 => Some(bytes.iter().map(|&byte| char::from(byte)).collect()),
+            _ => None,
+        };
+        let Some(value) = value else {
+            continue;
+        };
+        let preferred = platform == 3 && language == 0x0409;
+        let assign = |slot: &mut Option<String>| {
+            if slot.is_none() || preferred {
+                *slot = Some(value.clone());
+            }
+        };
+        match name_id {
+            1 => assign(&mut names.family),
+            2 => assign(&mut names.subfamily),
+            16 => assign(&mut names.typographic_family),
+            _ => {}
+        }
+    }
+    Some(names)
+}
+
+fn decode_utf16_be(bytes: &[u8]) -> Option<String> {
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+        .collect();
+    Some(char::decode_utf16(units).filter_map(Result::ok).collect())
 }
 
 /// The spellings kpathsea tries for an input file: the name with `.tex`
@@ -2354,7 +2535,7 @@ mod cli_lua_host {
 
     #[derive(Default)]
     pub(super) struct HostState {
-        pub(super) snapshot_tokens: Vec<(Rc<[u8]>, Meaning)>,
+        pub(super) snapshot_tokens: prelum_expand::LuaTokenSnapshot,
         pub(super) counts: BTreeMap<u16, i32>,
         pub(super) attributes: BTreeMap<u16, i32>,
         pub(super) dimens: BTreeMap<u16, i32>,
@@ -2362,6 +2543,8 @@ mod cli_lua_host {
         pub(super) mu_skips: BTreeMap<u16, GlueSpec>,
         pub(super) catcodes: Vec<u8>,
         pub(super) catcode_tables: Vec<u16>,
+        pub(super) cur_font: u16,
+        pub(super) mode: i64,
         pub(super) lower: Vec<i32>,
         pub(super) upper: Vec<i32>,
         pub(super) sfcode: Vec<i32>,
@@ -2538,6 +2721,8 @@ mod cli_lua_host {
                 .collect();
             state.catcodes = snapshot.catcodes;
             state.catcode_tables = snapshot.catcode_tables;
+            state.cur_font = snapshot.cur_font;
+            state.mode = snapshot.mode;
             state.lower = snapshot.lower;
             state.upper = snapshot.upper;
             state.sfcode = snapshot.sfcode;
@@ -2561,20 +2746,11 @@ mod cli_lua_host {
                     return Some(*meaning);
                 }
             }
-            let bytes = name.as_bytes();
-            for (entry, meaning) in &self.snapshot_tokens {
-                if entry.as_ref() == bytes {
-                    return Some(*meaning);
-                }
-            }
-            None
+            self.snapshot_tokens.lookup(name.as_bytes())
         }
 
         fn hashtokens(&self) -> Vec<String> {
-            self.snapshot_tokens
-                .iter()
-                .map(|(name, _)| String::from_utf8_lossy(name).into_owned())
-                .collect()
+            self.snapshot_tokens.hashtokens()
         }
 
         fn resolve_index(&self, kind: TexKind, register: &TexRegister) -> Result<u16, String> {
@@ -2621,6 +2797,15 @@ mod cli_lua_host {
             kind: TexKind,
             register: &TexRegister,
         ) -> Result<TexValue, String> {
+            if matches!(kind, TexKind::Nest) {
+                if matches!(register, TexRegister::Name(name) if name == "top") {
+                    return Ok(TexValue::Map(vec![(
+                        "mode".to_string(),
+                        TexValue::Int(self.mode),
+                    )]));
+                }
+                return Ok(TexValue::Nil);
+            }
             let index = self.resolve_index(kind, register)?;
             let value = match kind {
                 TexKind::Count => {
@@ -2758,6 +2943,17 @@ mod cli_lua_host {
     }
 
     impl Host for CliLuaHost {
+        fn font_current(&mut self) -> i64 {
+            i64::from(self.state.borrow().cur_font)
+        }
+
+        fn node_write(
+            &mut self,
+            _nodes: &[prelum_lua::NodeSnapshot],
+        ) -> Result<(), String> {
+            Ok(())
+        }
+
         fn tex_catcode_table_valid(&mut self, table: i64) -> bool {
             let Ok(table) = u16::try_from(table) else {
                 return false;
@@ -3105,7 +3301,35 @@ fn flush_pushed_tokens(
 
 #[cfg(feature = "lua")]
 fn convert_lua_output(output: prelum_lua::Output) -> prelum_expand::LuaOutput {
+    let node_writes = output
+        .node_ops
+        .iter()
+        .flat_map(|op| match op {
+            prelum_lua::NodeOp::Write { nodes } => nodes
+                .iter()
+                .filter_map(|node| {
+                    if node.node_type != 29 {
+                        return None;
+                    }
+                    let font = match node.fields.get("font") {
+                        Some(prelum_lua::NodeFieldValue::Int(value)) => {
+                            u16::try_from(*value).ok()?
+                        }
+                        _ => return None,
+                    };
+                    let ch = match node.fields.get("char") {
+                        Some(prelum_lua::NodeFieldValue::Int(value)) => {
+                            u32::try_from(*value).ok()?
+                        }
+                        _ => return None,
+                    };
+                    Some(prelum_expand::LuaWrittenNode::Glyph { font, ch })
+                })
+                .collect::<Vec<_>>(),
+        })
+        .collect();
     prelum_expand::LuaOutput {
+        node_writes,
         chunks: output
             .chunks
             .into_iter()
