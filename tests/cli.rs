@@ -545,3 +545,87 @@ fn a_hidden_tex_file_is_found_with_its_extension() {
     let log = std::fs::read_to_string(dir.join("doc.log")).expect("a log");
     assert!(log.contains("FOUND"), "{log}");
 }
+
+#[cfg(feature = "lua")]
+#[test]
+fn lua_char_given_token_pushes_like_a_chardef() {
+    let dir = scratch("lua-char-given");
+    let tex = dir.join("chardef.tex");
+    std::fs::write(
+        &tex,
+        r#"\chardef\mytrue=1 \edef\pushed{\directlua{token.put_next(token.new(1, token.command_id("char_given")))}}\message{[\expandafter\ifx\pushed\mytrue T\else F\fi]}"#,
+    )
+    .expect("the document is written");
+    let out = prelum(&[
+        tex.to_str().expect("a path"),
+        "--personality",
+        "luatex",
+        "--lua",
+        "--output-directory",
+        dir.to_str().expect("a path"),
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let log = std::fs::read_to_string(dir.join("chardef.log")).expect("a log");
+    assert!(log.contains("[T]"), "{log}");
+}
+
+#[cfg(feature = "lua")]
+#[test]
+fn lua_sprint_uses_the_named_catcode_table() {
+    let dir = scratch("lua-sprint-table");
+    let tex = dir.join("table.tex");
+    std::fs::write(
+        &tex,
+        r#"\initcatcodetable2 \catcode`\0=9 \edef\x{\directlua{tex.sprint(2,status.shell_escape)}}\message{[\meaning\x]}"#,
+    )
+    .expect("the document is written");
+    let out = prelum(&[
+        tex.to_str().expect("a path"),
+        "--personality",
+        "luatex",
+        "--lua",
+        "--output-directory",
+        dir.to_str().expect("a path"),
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let log = std::fs::read_to_string(dir.join("table.log")).expect("a log");
+    assert!(log.contains("macro:->0"), "{log}");
+}
+
+#[cfg(feature = "lua")]
+#[test]
+fn lua_set_macro_defines_a_macro_for_the_engine() {
+    let dir = scratch("lua-set-macro");
+    let tex = dir.join("macro.tex");
+    std::fs::write(
+        &tex,
+        r#"\directlua{token.set_macro("luafoo", "OK")}\message{[\luafoo]}"#,
+    )
+    .expect("the document is written");
+    let out = prelum(&[
+        tex.to_str().expect("a path"),
+        "--personality",
+        "luatex",
+        "--lua",
+        "--output-directory",
+        dir.to_str().expect("a path"),
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let log = std::fs::read_to_string(dir.join("macro.log")).expect("a log");
+    assert!(log.contains("[OK]"), "{log}");
+}

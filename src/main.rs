@@ -1550,9 +1550,21 @@ fn scene_of(interpreter: &Interpreter, inputs: &[PathBuf]) -> Scene {
     // The DVI page's origin is one inch in from the paper's corner, shifted
     // by `\hoffset` and `\voffset`; the sheet's size comes from the
     // document's `papersize` special or, failing that, from the page box.
+    let (page_width, page_height) =
+        if interpreter.personality() == Personality::LuaTeX {
+            (
+                eqtb.dimen_par(DimenPar::Pagewidth),
+                eqtb.dimen_par(DimenPar::Pageheight),
+            )
+        } else {
+            (
+                eqtb.dimen_par(DimenPar::PdfPageWidth),
+                eqtb.dimen_par(DimenPar::PdfPageHeight),
+            )
+        };
     let paper = prelum_scene::Paper {
-        width: eqtb.dimen_par(DimenPar::PdfPageWidth),
-        height: eqtb.dimen_par(DimenPar::PdfPageHeight),
+        width: page_width,
+        height: page_height,
         x: 4_736_286i32.saturating_add(eqtb.dimen_par(DimenPar::HOffset)),
         y: 4_736_286i32.saturating_add(eqtb.dimen_par(DimenPar::VOffset)),
     };
@@ -2349,6 +2361,7 @@ mod cli_lua_host {
         pub(super) skips: BTreeMap<u16, GlueSpec>,
         pub(super) mu_skips: BTreeMap<u16, GlueSpec>,
         pub(super) catcodes: Vec<u8>,
+        pub(super) catcode_tables: Vec<u16>,
         pub(super) lower: Vec<i32>,
         pub(super) upper: Vec<i32>,
         pub(super) sfcode: Vec<i32>,
@@ -2482,6 +2495,12 @@ mod cli_lua_host {
                 active: token.active,
             });
         }
+        if token.command == command_id("char_given") {
+            let ch = u32::try_from(token.index)
+                .ok()
+                .and_then(char::from_u32)?;
+            return Some(prelum_expand::LuaPushToken::CharGiven(ch));
+        }
         if let Ok(command) = u8::try_from(token.command) {
             if let Some(cat) = Catcode::from_u8(command) {
                 if let Some(ch) = u32::try_from(token.index)
@@ -2518,6 +2537,7 @@ mod cli_lua_host {
                 .map(|(index, value)| (index, glue_spec(value)))
                 .collect();
             state.catcodes = snapshot.catcodes;
+            state.catcode_tables = snapshot.catcode_tables;
             state.lower = snapshot.lower;
             state.upper = snapshot.upper;
             state.sfcode = snapshot.sfcode;
@@ -2738,6 +2758,13 @@ mod cli_lua_host {
     }
 
     impl Host for CliLuaHost {
+        fn tex_catcode_table_valid(&mut self, table: i64) -> bool {
+            let Ok(table) = u16::try_from(table) else {
+                return false;
+            };
+            self.state.borrow().catcode_tables.contains(&table)
+        }
+
         fn tex_get(&mut self, kind: TexKind, register: &TexRegister) -> Result<TexValue, String> {
             self.state.borrow().get_register(kind, register)
         }
@@ -2883,6 +2910,22 @@ mod cli_lua_host {
                 return Ok(true);
             }
             Ok(meaning != Meaning::Undefined)
+        }
+
+        fn token_set_macro(
+            &mut self,
+            table: Option<i64>,
+            name: &str,
+            value: &str,
+            global: bool,
+        ) -> Result<(), String> {
+            self.state.borrow_mut().changes.macros.push(prelum_expand::LuaMacroBody {
+                table: table.and_then(|table| i32::try_from(table).ok()),
+                name: name.to_string(),
+                text: value.to_string(),
+                global,
+            });
+            Ok(())
         }
 
         fn token_put_next(&mut self, tokens: &[TokenData]) -> Result<(), String> {
@@ -3070,6 +3113,7 @@ fn convert_lua_output(output: prelum_lua::Output) -> prelum_expand::LuaOutput {
                 text: chunk.text,
                 other: chunk.other,
                 catcode: chunk.catcode,
+                catcode_table: chunk.catcode_table,
                 destination: match chunk.destination {
                     prelum_lua::ChunkDestination::Input => {
                         prelum_expand::ChunkDestination::Input
